@@ -418,32 +418,53 @@ func (s *Server) getSourceCatalogEntry(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, 400, "invalid_request", "invalid catalog id", false)
 		return
 	}
-	readCtx, entry, source, done, err := s.beginCatalogEntryRead(r.Context(), id)
-	if err != nil {
-		writeUpstreamError(w, err)
-		return
-	}
-	defer done()
-	r = r.WithContext(readCtx)
-	// A retained missing record is provenance with personal state: its source
-	// confirmed the absence, so it has no current published file set to judge.
-	// Every other source-backed card, including a metadata-only parent, must
-	// pass the same admission rule as browse and tracks.
-	if catalogEntryAdmissionRequired(entry) {
-		admission, err := catalogPublishedEntryAdmission(r.Context(), s.catalogRead(r.Context()), entry.ID)
+	requestCtx := r.Context()
+	var entry catalogEntry
+	var source remoteSourceForUse
+	var checkedAt string
+	var checkPending bool
+	for attempt := 0; attempt < 2; attempt++ {
+		readCtx, currentEntry, currentSource, done, err := s.beginCatalogEntryRead(requestCtx, id)
+		if err != nil {
+			writeUpstreamError(w, err)
+			return
+		}
+		defer done()
+		entry, source = currentEntry, currentSource
+		r = r.WithContext(readCtx)
+		// A retained missing record is provenance with personal state: its source
+		// confirmed the absence, so it has no current published file set to judge.
+		// Every other source-backed card, including a metadata-only parent, must
+		// pass the same admission rule as browse and tracks.
+		if catalogEntryAdmissionRequired(entry) {
+			admission, err := catalogPublishedEntryAdmission(r.Context(), s.catalogRead(r.Context()), entry.ID)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			if !admission.Admitted() {
+				writeCatalogEntryNotAvailable(w, admission)
+				return
+			}
+		}
+		if attempt == 0 {
+			checkedAt, checkPending, err = s.readCatalogEntryAvailability(r.Context(), entry, source)
+		} else {
+			checkedAt, err = s.readCatalogEntryCheckedAt(r.Context(), entry.ID)
+		}
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		if !admission.Admitted() {
-			writeCatalogEntryNotAvailable(w, admission)
-			return
+		if attempt == 0 && !checkPending {
+			// A worker can publish and clear pending after this read transaction
+			// began. Reopen once after observing completion so every detail field
+			// includes that publication. Keep the sampled false result: resampling
+			// after another snapshot would reopen the same completion race.
+			done()
+			continue
 		}
-	}
-	checkedAt, checkPending, err := s.readCatalogEntryAvailability(r.Context(), entry, source)
-	if err != nil {
-		writeError(w, err)
-		return
+		break
 	}
 	var rating sql.NullInt64
 	note := ""

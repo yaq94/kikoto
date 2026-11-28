@@ -34,14 +34,13 @@ func catalogDirectoryNeedsCheck(status, checkedAt string, now time.Time) bool {
 // readCatalogEntryAvailability uses the same published snapshot as the saved
 // directory. Only a reader with remote:track can request a background check.
 func (s *Server) readCatalogEntryAvailability(ctx context.Context, entry catalogEntry, source remoteSourceForUse) (string, bool, error) {
-	var checkedAt string
-	if err := s.catalogRead(ctx).QueryRowContext(ctx, `SELECT COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ',status_checked_at),'')
-		FROM source_catalog_entry WHERE id=?`, entry.ID).Scan(&checkedAt); err != nil {
+	checkedAt, err := s.readCatalogEntryCheckedAt(ctx, entry.ID)
+	if err != nil {
 		return "", false, err
 	}
 	viewer, known := userFromContext(ctx)
 	if source.Enabled && source.SourceType == sourceTypeOpenList && known && userHasPermission(viewer, "remote:track") && catalogDirectoryNeedsCheck(entry.Status, checkedAt, time.Now()) {
-		s.enqueueCatalogDirectoryCheck(entry.ID)
+		return checkedAt, s.enqueueCatalogDirectoryCheck(entry.ID), nil
 	}
 	s.catalogAvailabilityMu.Lock()
 	_, pending := s.catalogAvailabilityQueued[entry.ID]
@@ -49,26 +48,33 @@ func (s *Server) readCatalogEntryAvailability(ctx context.Context, entry catalog
 	return checkedAt, pending, nil
 }
 
+func (s *Server) readCatalogEntryCheckedAt(ctx context.Context, id int64) (string, error) {
+	var checkedAt string
+	err := s.catalogRead(ctx).QueryRowContext(ctx, `SELECT COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ',status_checked_at),'')
+		FROM source_catalog_entry WHERE id=?`, id).Scan(&checkedAt)
+	return checkedAt, err
+}
+
 // enqueueCatalogDirectoryCheck coalesces requests for the same card. The queue
 // is deliberately small: a work page has only a few catalog tabs, and a full
-// queue must not delay the page response.
-func (s *Server) enqueueCatalogDirectoryCheck(id int64) {
+// queue must not delay the page response. Its result captures pending work in
+// the same critical section as admission, before a worker can clear the marker.
+func (s *Server) enqueueCatalogDirectoryCheck(id int64) bool {
 	if id <= 0 || s.catalogAvailabilityQueue == nil {
-		return
+		return false
 	}
 	s.catalogAvailabilityMu.Lock()
+	defer s.catalogAvailabilityMu.Unlock()
 	if _, exists := s.catalogAvailabilityQueued[id]; exists {
-		s.catalogAvailabilityMu.Unlock()
-		return
+		return true
 	}
 	s.catalogAvailabilityQueued[id] = struct{}{}
-	s.catalogAvailabilityMu.Unlock()
 	select {
 	case s.catalogAvailabilityQueue <- id:
+		return true
 	default:
-		s.catalogAvailabilityMu.Lock()
 		delete(s.catalogAvailabilityQueued, id)
-		s.catalogAvailabilityMu.Unlock()
+		return false
 	}
 }
 
@@ -99,7 +105,7 @@ func (s *Server) runCatalogAvailabilityCheck(ctx context.Context, id int64) {
 	}()
 	checkCtx, cancel := context.WithTimeout(ctx, catalogAvailabilityTimeout)
 	defer cancel()
-	status, err := s.refreshCatalogEntry(checkCtx, id)
+	status, err := s.refreshCatalogEntryIfNeeded(checkCtx, id, true)
 	if err != nil && ctx.Err() == nil {
 		slog.Warn("catalog availability check failed", "catalog_entry_id", id, "status", status, "error", err)
 	}

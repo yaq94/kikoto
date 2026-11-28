@@ -41,6 +41,10 @@ func (s *Server) refreshCatalogDirectory(w http.ResponseWriter, r *http.Request)
 // refreshCatalogEntry publishes a complete playable snapshot. A failed refresh
 // keeps the previous snapshot and records the failure on the card itself.
 func (s *Server) refreshCatalogEntry(ctx context.Context, id int64) (string, error) {
+	return s.refreshCatalogEntryIfNeeded(ctx, id, false)
+}
+
+func (s *Server) refreshCatalogEntryIfNeeded(ctx context.Context, id int64, onlyStale bool) (string, error) {
 	entry, source, err := s.loadSourceCatalogEntry(ctx, id)
 	if err != nil {
 		return "", err
@@ -59,6 +63,19 @@ func (s *Server) refreshCatalogEntry(ctx context.Context, id int64) (string, err
 	}
 	if source.ID != lockedSourceID {
 		return "", errRemoteSourceNotUsable
+	}
+	if onlyStale {
+		// A queued reader can hold an older snapshot than a completed refresh.
+		// Recheck the published observation after acquiring source ownership.
+		var status, checkedAt string
+		if err = s.catalogRead(ctx).QueryRowContext(ctx, `SELECT availability_status,
+			COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ',status_checked_at),'')
+			FROM source_catalog_entry WHERE id=?`, entry.ID).Scan(&status, &checkedAt); err != nil {
+			return "", err
+		}
+		if !catalogDirectoryNeedsCheck(status, checkedAt, time.Now()) {
+			return status, nil
+		}
 	}
 	sourceRoot := entry.SourceRoot
 	if sourceRoot == "" {
