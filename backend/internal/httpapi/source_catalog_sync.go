@@ -256,7 +256,6 @@ func (s *Server) executeCatalogIncrementalSync(ctx context.Context, runID, sourc
 			state.Note = appendCatalogSyncNote(state.Note, "no non-leaf directories were probed")
 		}
 		settle := context.WithoutCancel(ctx)
-		_ = s.finishCatalogSyncRun(settle, runID, status, state)
 		// A pending publication is recoverable work even when dispatch already
 		// advanced today's boundary. Reuse the existing schedule and its hold
 		// deadline so a restart or low-space pause does not wait another day.
@@ -274,7 +273,8 @@ func (s *Server) executeCatalogIncrementalSync(ctx context.Context, runID, sourc
 		// refuses while a sync holds the lease. When the weekly boundary came
 		// due during this run, leave one pending bit for the scheduler to
 		// consume after the lease is gone.
-		_ = s.markCatalogResumeFullAfterSync(settle, sourceID)
+		_ = s.markCatalogResumeFullAfterSync(settle, sourceID, runID)
+		_ = s.finishCatalogSyncRun(settle, runID, status, state)
 	}()
 
 	options, generation, err := s.catalogSyncOptions(ctx, sourceID)
@@ -290,6 +290,26 @@ func (s *Server) executeCatalogIncrementalSync(ctx context.Context, runID, sourc
 		deferredUntil = catalogDeferralDeadline(s.catalogTime())
 		return nil
 	}
+	// Establish the durable attempt before source preflight. A configuration
+	// failure still settles a real job; a resource pause above remains deferred
+	// without consuming an attempt, and an enqueue-only crash has no marker.
+	lease, err := s.beginCatalogSyncLease(ctx, runID, generation)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		status := state.Status
+		if runErr != nil {
+			status = "failed"
+			var paused catalogSyncPaused
+			if errors.As(runErr, &paused) {
+				status = "partial"
+			}
+		} else if status == "" || status == "running" {
+			status = "succeeded"
+		}
+		lease.release(status)
+	}()
 	source, err := s.catalogIndexSource(ctx, sourceID)
 	if err != nil {
 		return err
@@ -322,24 +342,6 @@ func (s *Server) executeCatalogIncrementalSync(ctx context.Context, runID, sourc
 	if err != nil {
 		return err
 	}
-	lease, err := s.beginCatalogSyncLease(ctx, runID, generation)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		status := state.Status
-		if runErr != nil {
-			status = "failed"
-			var paused catalogSyncPaused
-			if errors.As(runErr, &paused) {
-				status = "partial"
-			}
-		} else if status == "" || status == "running" {
-			status = "succeeded"
-		}
-		lease.release(status)
-	}()
-
 	failed := false
 	ctx, publicationID, err := s.beginCatalogPublication(ctx, sourceID, catalogPublicationOwner("sync", generation))
 	if err != nil {
@@ -585,22 +587,49 @@ func catalogDeferralReason(pause string) string {
 // markCatalogResumeFullAfterSync records a due weekly boundary without
 // enqueueing anything. The scheduler serialises the full generation after the
 // sync lease is released.
-func (s *Server) markCatalogResumeFullAfterSync(ctx context.Context, sourceID int64) error {
+func (s *Server) markCatalogResumeFullAfterSync(ctx context.Context, sourceID, syncRunID int64) error {
 	now := s.catalogTime()
-	var weeklyDue int64
+	tx, release, err := beginTxWithDatabaseBusyRetry(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	defer release()
+	var weeklyDue, generation int64
 	var resume int
-	err := s.db.QueryRowContext(ctx, `SELECT weekly_due_at,resume_full_pending
-		FROM source_catalog_schedule WHERE file_source_id=?`, sourceID).Scan(&weeklyDue, &resume)
+	err = tx.QueryRowContext(ctx, `SELECT schedule.weekly_due_at,schedule.resume_full_pending,scan.workflow_run_id
+		FROM source_catalog_schedule schedule JOIN source_catalog_scan scan ON scan.file_source_id=schedule.file_source_id
+		WHERE schedule.file_source_id=?`, sourceID).Scan(&weeklyDue, &resume, &generation)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if resume != 0 || weeklyDue > now.Unix() {
+	if resume == 0 && weeklyDue > now.Unix() {
 		return nil
 	}
-	return setCatalogResumeFullPendingTx(ctx, s.db, sourceID)
+	if resume == 0 {
+		if err = setCatalogResumeFullPendingTx(ctx, tx.Tx, sourceID); err != nil {
+			return err
+		}
+	}
+	// An already running sync can cross the weekly boundary. Record its real
+	// attempt before exposing its terminal state to the next dispatcher tick.
+	if err = recordCatalogWeeklyRepairAttemptTx(ctx, tx.Tx, syncRunID, generation); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func recordCatalogWeeklyRepairAttemptTx(ctx context.Context, exec sqlExecer, syncRunID, generation int64) error {
+	_, err := exec.ExecContext(ctx, `UPDATE workflow_run SET summary_json=json_set(summary_json,'$.catalogWeeklyRepairSyncRunId',?)
+		WHERE id=? AND status='partial' AND EXISTS (
+			SELECT 1 FROM source_catalog_scan scan JOIN source_catalog_schedule schedule ON schedule.file_source_id=scan.file_source_id
+			WHERE scan.workflow_run_id=workflow_run.id AND schedule.resume_full_pending=1)
+		AND EXISTS (SELECT 1 FROM workflow_job job WHERE job.worker_type=?
+			AND json_extract(job.payload_json,'$.syncRunId')=?
+			AND json_extract(job.checkpoint_json,'$.probeGeneration')=workflow_run.id)`, syncRunID, generation, sourceCatalogSyncWorkerType, syncRunID)
+	return err
 }
 
 // settleInterruptedCatalogSyncTiming runs once at startup. A process that
@@ -1167,6 +1196,14 @@ func (s *Server) beginCatalogSyncLease(ctx context.Context, syncRunID, generatio
 		return nil, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE workflow_job SET locked_by=?,locked_at=CURRENT_TIMESTAMP,heartbeat_at=CURRENT_TIMESTAMP,checkpoint_json=json_set(checkpoint_json,'$.probeBlocked',0) WHERE id=?`, token, jobID); err != nil {
+		s.workflowLeases.release(token)
+		cancel()
+		return nil, err
+	}
+	// Retention preserves the full referenced by source_catalog_scan, even when
+	// an old sync job is removed. Store the attempted repair there atomically
+	// with its job, preserving the full's unresolved coverage summary.
+	if err = recordCatalogWeeklyRepairAttemptTx(ctx, tx.Tx, syncRunID, generation); err != nil {
 		s.workflowLeases.release(token)
 		cancel()
 		return nil, err

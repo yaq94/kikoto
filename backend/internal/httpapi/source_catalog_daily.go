@@ -118,9 +118,11 @@ func (s *Server) dispatchCatalogUpdate(ctx context.Context, sourceID int64, now 
 	var generation int64
 	var runStatus string
 	var directories int
-	err = tx.QueryRowContext(ctx, `SELECT scan.options_json,scan.workflow_run_id,run.status,scan.directories
+	var weeklyRepairAttempted bool
+	err = tx.QueryRowContext(ctx, `SELECT scan.options_json,scan.workflow_run_id,run.status,scan.directories,
+		COALESCE(json_extract(run.summary_json,'$.catalogWeeklyRepairSyncRunId'),0)>0
 		FROM source_catalog_scan scan JOIN workflow_run run ON run.id=scan.workflow_run_id
-		WHERE scan.file_source_id=?`, sourceID).Scan(&optionsJSON, &generation, &runStatus, &directories)
+		WHERE scan.file_source_id=?`, sourceID).Scan(&optionsJSON, &generation, &runStatus, &directories, &weeklyRepairAttempted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -151,6 +153,15 @@ func (s *Server) dispatchCatalogUpdate(ctx context.Context, sourceID int64, now 
 			}
 			if fullRunning {
 				if err = setCatalogPendingFullRunTx(ctx, tx.Tx, sourceID, generation); err != nil {
+					return err
+				}
+			}
+			if syncRunning && runStatus == "partial" {
+				var syncRunID int64
+				if err = tx.QueryRowContext(ctx, `SELECT id FROM source_catalog_sync_run WHERE file_source_id=? AND status='running'`, sourceID).Scan(&syncRunID); err != nil {
+					return err
+				}
+				if err = recordCatalogWeeklyRepairAttemptTx(ctx, tx.Tx, syncRunID, generation); err != nil {
 					return err
 				}
 			}
@@ -236,12 +247,20 @@ func (s *Server) dispatchCatalogUpdate(ctx context.Context, sourceID int64, now 
 					return err
 				}
 				return tx.Commit()
+			case pendingStatus == "partial" && schedule.PendingFullRunID.Int64 == generation && directories > 0 && !weeklyRepairAttempted:
+				return s.dispatchCatalogSync(ctx, tx, sourceID, "weekly-recovery")
 			default:
 				if err = clearCatalogPendingFullRunTx(ctx, tx.Tx, sourceID); err != nil {
 					return err
 				}
 				return tx.Commit()
 			}
+		}
+		// A partial generation may have no pending id after interrupted scheduling.
+		// Its durable worker marker counts an attempted repair, never coverage or
+		// success. Keep both due boundaries until the pending full succeeds.
+		if runStatus == "partial" && directories > 0 && !weeklyRepairAttempted {
+			return s.dispatchCatalogSync(ctx, tx, sourceID, "weekly-recovery")
 		}
 		queued, queueErr := s.enqueueSourceCatalogIndexTx(ctx, tx.Tx, sourceID, options, "interval", true)
 		if queueErr != nil {

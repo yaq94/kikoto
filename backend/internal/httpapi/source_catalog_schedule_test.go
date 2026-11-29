@@ -3,8 +3,11 @@ package httpapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
+	"reflect"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -470,6 +473,315 @@ func TestCatalogScheduleRunningFullRegistersPendingRun(t *testing.T) {
 	dispatchCatalog(t, f)
 	if jobs := countQueuedFullJobs(t, f); jobs != 1 {
 		t.Fatalf("second tick queued %d full jobs, want no duplicate", jobs)
+	}
+}
+
+// Crossing Sunday while a full runs must not let a partial settlement bypass
+// maintenance of its healthy branches. Both the recorded pending id and an
+// already-cleared pending id keep the same generation until one repair settles.
+func TestCatalogSchedulePendingPartialRepairsBeforeWeeklyFull(t *testing.T) {
+	for _, pending := range []string{"recorded", "cleared", "ordinary-weekly"} {
+		t.Run(pending, func(t *testing.T) {
+			tree := newCatalogSyncTestTree()
+			tree.set("/", catalogSyncTestEntry{Name: "Example A", IsDir: true, Modified: "a1"}, catalogSyncTestEntry{Name: "Example Empty", IsDir: true, Modified: "e1"})
+			tree.set("/Example A", catalogSyncTestEntry{Name: "Example Work", IsDir: true, Modified: "w1"})
+			tree.set("/Example A/Example Work", catalogSyncTestEntry{Name: "01.mp3", Size: 100, Modified: "f1"})
+			tree.set("/Example Empty")
+			var block atomic.Bool
+			entered, release := make(chan struct{}, 1), make(chan struct{})
+			t.Cleanup(func() {
+				if block.Swap(false) {
+					close(release)
+				}
+			})
+			handler := tree.handler(t)
+			f := newCatalogIndexFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if block.Load() && r.URL.Path == "/api/fs/dirs" {
+					select {
+					case entered <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			now := shanghaiTestTime(2030, time.January, 6, 3, 0)
+			f.server.catalogNow = func() time.Time { return now }
+			f.request(t, http.MethodPost, "/catalog/index", `{"intervalMs":100,"concurrency":1}`, http.StatusAccepted)
+			setCatalogScheduleTestState(t, f, catalogScheduleState{Daily: now.Unix(), Weekly: now.Unix()})
+			if pending != "ordinary-weekly" {
+				dispatchCatalog(t, f)
+				if state := readCatalogSchedule(t, f); !state.ResumeFull || !state.PendingFullRunID.Valid {
+					t.Fatalf("running full was not registered at weekly boundary: %+v", state)
+				}
+			}
+			p := f.drain(t)
+			if p["status"] != "partial" || p["unconfirmedEmptyDirectories"] != float64(1) {
+				t.Fatalf("full must retain its unresolved empty range: %#v", p)
+			}
+			generation := int64(p["runId"].(float64))
+			var originalSummary map[string]any
+			var originalRaw string
+			if err := f.server.db.QueryRow(`SELECT summary_json FROM workflow_run WHERE id=?`, generation).Scan(&originalRaw); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(originalRaw), &originalSummary); err != nil {
+				t.Fatal(err)
+			}
+			if pending == "cleared" {
+				metadataReviewExec(t, f.server.db, `UPDATE source_catalog_schedule SET pending_full_run_id=NULL WHERE file_source_id=?`, f.sourceID(t))
+			}
+			tree.addFile("/Example A/Example Work", "02.mp3", 200, "f2")
+			tree.setModified("/Example A", "Example Work", "w2")
+			block.Store(true)
+			dispatchCatalog(t, f)
+			if runs := countCatalogSyncRuns(t, f); runs != 1 {
+				t.Fatalf("pending partial skipped its maintenance repair: syncs=%d fulls=%d", runs, countQueuedFullJobs(t, f))
+			}
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("repair never probed the existing generation")
+			}
+			dispatchCatalog(t, f)
+			if countCatalogSyncRuns(t, f) != 1 || countQueuedFullJobs(t, f) != 0 {
+				t.Fatal("tick overlapped the running repair")
+			}
+			state := readCatalogSchedule(t, f)
+			if !state.ResumeFull || state.Daily != now.Unix() || state.Weekly != now.Unix() {
+				t.Fatalf("repair advanced pending boundaries: %+v", state)
+			}
+			block.Store(false)
+			close(release)
+			p = waitCatalogSyncSettled(t, f)
+			if p["runId"] != float64(generation) || p["status"] != "partial" || p["unconfirmedEmptyDirectories"] != float64(1) {
+				t.Fatalf("maintenance replaced or overstated the partial generation: %#v", p)
+			}
+			if list := f.request(t, http.MethodGet, "/works?q=02", "", 200); len(list["works"].([]any)) != 1 {
+				t.Fatalf("healthy-branch maintenance did not publish the changed file: %#v", list)
+			}
+			var summary map[string]any
+			var raw string
+			if err := f.server.db.QueryRow(`SELECT summary_json FROM workflow_run WHERE id=?`, generation).Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(raw), &summary); err != nil {
+				t.Fatal(err)
+			}
+			if summary["catalogWeeklyRepairSyncRunId"] != p["lastSync"].(map[string]any)["id"] {
+				t.Fatalf("repair dispatch not retained on current generation: %#v", summary)
+			}
+			delete(summary, "catalogWeeklyRepairSyncRunId")
+			if !reflect.DeepEqual(summary, originalSummary) {
+				t.Fatalf("repair changed full coverage summary: before=%#v after=%#v", originalSummary, summary)
+			}
+			var removable bool
+			if err := f.server.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM workflow_run run WHERE run.id=? AND `+oldWorkflowRunCondition+`)`, generation).Scan(&removable); err != nil {
+				t.Fatal(err)
+			}
+			if removable {
+				t.Fatal("retention can discard current generation repair marker")
+			}
+			// Independent sync workflow history can expire; the current full's
+			// marker must still prevent another repair after that history is gone.
+			metadataReviewExec(t, f.server.db, `DELETE FROM workflow_run WHERE id IN (SELECT workflow_run_id FROM workflow_job WHERE worker_type=?)`, sourceCatalogSyncWorkerType)
+			// A freshly composed dispatcher must read the persisted marker too.
+			restarted := NewServer(f.server.db, f.server.cfg)
+			restarted.catalogNow = f.server.catalogNow
+			t.Cleanup(func() { _ = restarted.Shutdown(context.Background()) })
+			f.server = restarted
+			dispatchCatalog(t, f)
+			if pending == "recorded" {
+				dispatchCatalog(t, f)
+			}
+			if countCatalogSyncRuns(t, f) != 1 || countQueuedFullJobs(t, f) != 1 {
+				t.Fatal("settled repair repeated instead of queuing one weekly full")
+			}
+			dispatchCatalog(t, f)
+			if countQueuedFullJobs(t, f) != 1 {
+				t.Fatal("pending weekly full duplicated")
+			}
+			tree.set("/Example Empty", catalogSyncTestEntry{Name: "02.mp3", Size: 100, Modified: "e2"})
+			if p = f.drain(t); p["status"] != "complete" {
+				t.Fatalf("follow-up full did not settle: %#v", p)
+			}
+			dispatchCatalog(t, f)
+			state = readCatalogSchedule(t, f)
+			if state.ResumeFull || state.PendingFullRunID.Valid || state.Weekly != shanghaiTestTime(2030, time.January, 13, 3, 0).Unix() {
+				t.Fatalf("completed weekly full did not advance schedule: %+v", state)
+			}
+		})
+	}
+}
+
+func TestCatalogSchedulePartialSyncCrossingWeeklyCountsAsRepair(t *testing.T) {
+	for _, tickDuringSync := range []bool{true, false} {
+		t.Run(strconv.FormatBool(tickDuringSync), func(t *testing.T) {
+			tree := newCatalogSyncTestTree()
+			tree.set("/", catalogSyncTestEntry{Name: "Example Work", IsDir: true, Modified: "w1"}, catalogSyncTestEntry{Name: "Example Empty", IsDir: true, Modified: "e1"})
+			tree.set("/Example Work", catalogSyncTestEntry{Name: "01.mp3", Size: 100, Modified: "f1"})
+			tree.set("/Example Empty")
+			var block atomic.Bool
+			entered, release := make(chan struct{}, 1), make(chan struct{})
+			t.Cleanup(func() {
+				if block.Swap(false) {
+					close(release)
+				}
+			})
+			handler := tree.handler(t)
+			f := newCatalogIndexFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if block.Load() && r.URL.Path == "/api/fs/dirs" {
+					select {
+					case entered <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			weekly := shanghaiTestTime(2030, time.January, 6, 3, 0)
+			var clock atomic.Int64
+			clock.Store(weekly.Add(-time.Minute).Unix())
+			f.server.catalogNow = func() time.Time { return time.Unix(clock.Load(), 0) }
+			if p := f.runFullScan(t, ""); p["status"] != "partial" {
+				t.Fatalf("expected partial generation: %#v", p)
+			}
+			setCatalogScheduleTestState(t, f, catalogScheduleState{Daily: weekly.Unix(), Weekly: weekly.Unix(), ManualPending: true})
+			block.Store(true)
+			dispatchCatalog(t, f)
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("manual sync did not start")
+			}
+			clock.Store(weekly.Unix())
+			if tickDuringSync {
+				dispatchCatalog(t, f)
+			}
+			block.Store(false)
+			close(release)
+			waitCatalogSyncSettled(t, f)
+			dispatchCatalog(t, f)
+			if countCatalogSyncRuns(t, f) != 1 || countQueuedFullJobs(t, f) != 1 {
+				t.Fatal("sync spanning weekly was repeated instead of followed by a weekly full")
+			}
+			state := readCatalogSchedule(t, f)
+			if !state.ResumeFull || state.Daily != weekly.Unix() || state.Weekly != weekly.Unix() {
+				t.Fatalf("incomplete weekly work advanced boundaries: %+v", state)
+			}
+		})
+	}
+}
+
+func pendingPartialCatalogFixture(t *testing.T) (catalogIndexFixture, int64, time.Time) {
+	t.Helper()
+	tree := newCatalogSyncTestTree()
+	tree.set("/", catalogSyncTestEntry{Name: "Example Work", IsDir: true, Modified: "w1"}, catalogSyncTestEntry{Name: "Example Empty", IsDir: true, Modified: "e1"})
+	tree.set("/Example Work", catalogSyncTestEntry{Name: "01.mp3", Size: 100, Modified: "f1"})
+	tree.set("/Example Empty")
+	f := newCatalogSyncFixture(t, tree)
+	now := shanghaiTestTime(2030, time.January, 6, 3, 0)
+	f.server.catalogNow = func() time.Time { return now }
+	p := f.runFullScan(t, "")
+	if p["status"] != "partial" {
+		t.Fatalf("expected partial generation: %#v", p)
+	}
+	setCatalogScheduleTestState(t, f, catalogScheduleState{Daily: now.Unix(), Weekly: now.Unix(), ResumeFull: true})
+	return f, int64(p["runId"].(float64)), now
+}
+
+func TestCatalogScheduleRepairEnqueueCrashRetriesWithoutRevivingRun(t *testing.T) {
+	f, generation, now := pendingPartialCatalogFixture(t)
+	ctx := context.Background()
+	queued, err := f.server.queueCatalogIncrementalSync(ctx, f.sourceID(t), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The queue commit survives, but no worker acquired a durable job before the
+	// process stopped. Startup settles that row; it cannot count as a repair.
+	if err = f.server.settleInterruptedCatalogSyncTiming(ctx); err != nil {
+		t.Fatal(err)
+	}
+	dispatchCatalog(t, f)
+	p := waitCatalogSyncSettled(t, f)
+	if countCatalogSyncRuns(t, f) != 2 || countQueuedFullJobs(t, f) != 0 || p["runId"] != float64(generation) {
+		t.Fatalf("enqueue-only crash skipped its repair: %#v", p)
+	}
+	var status string
+	if err = f.server.db.QueryRow(`SELECT status FROM source_catalog_sync_run WHERE id=?`, queued).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" || p["lastSync"].(map[string]any)["id"] == float64(queued) {
+		t.Fatalf("interrupted terminal row was revived: status=%s progress=%#v", status, p)
+	}
+	dispatchCatalog(t, f)
+	if countCatalogSyncRuns(t, f) != 2 || countQueuedFullJobs(t, f) != 1 {
+		t.Fatal("actual repair did not allow the weekly full")
+	}
+	if state := readCatalogSchedule(t, f); state.Daily != now.Unix() || state.Weekly != now.Unix() || !state.ResumeFull {
+		t.Fatalf("repair advanced due boundaries: %+v", state)
+	}
+}
+
+func TestCatalogScheduleRepairPreflightFailureCountsOnce(t *testing.T) {
+	f, generation, _ := pendingPartialCatalogFixture(t)
+	ctx := context.Background()
+	queued, err := f.server.queueCatalogIncrementalSync(ctx, f.sourceID(t), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Configuration can change between enqueue and worker preflight.
+	metadataReviewExec(t, f.server.db, `UPDATE file_source SET enabled=0 WHERE id=?`, f.sourceID(t))
+	if err = f.server.executeCatalogIncrementalSync(ctx, queued, f.sourceID(t)); err == nil {
+		t.Fatal("disabled source passed worker preflight")
+	}
+	var status string
+	if err = f.server.db.QueryRow(`SELECT job.status FROM workflow_job job WHERE job.worker_type=? AND json_extract(job.payload_json,'$.syncRunId')=?`, sourceCatalogSyncWorkerType, queued).Scan(&status); err != nil {
+		t.Fatalf("preflight failure has no durable attempt: %v", err)
+	}
+	if status != "failed" {
+		t.Fatalf("preflight job status=%s, want failed", status)
+	}
+	metadataReviewExec(t, f.server.db, `UPDATE file_source SET enabled=1 WHERE id=?`, f.sourceID(t))
+	dispatchCatalog(t, f)
+	dispatchCatalog(t, f)
+	if countCatalogSyncRuns(t, f) != 1 || countQueuedFullJobs(t, f) != 1 {
+		t.Fatal("failed repair preflight caused a repair dispatch loop")
+	}
+	var fullStatus string
+	if err = f.server.db.QueryRow(`SELECT status FROM workflow_run WHERE id=?`, generation).Scan(&fullStatus); err != nil {
+		t.Fatal(err)
+	}
+	if fullStatus != "partial" {
+		t.Fatalf("repair failure changed full status to %s", fullStatus)
+	}
+}
+
+func TestCatalogScheduleRepairResourcePauseDoesNotCount(t *testing.T) {
+	f, _, now := pendingPartialCatalogFixture(t)
+	ctx := context.Background()
+	queued, err := f.server.queueCatalogIncrementalSync(ctx, f.sourceID(t), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadataReviewExec(t, f.server.db, `INSERT INTO app_setting(key,value_json) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, catalogMaintenanceSetting,
+		mustJSON(catalogMaintenanceState{Until: now.Add(30 * time.Minute), Reason: "synthetic hold"}))
+	if err = f.server.executeCatalogIncrementalSync(ctx, queued, f.sourceID(t)); err != nil {
+		t.Fatal(err)
+	}
+	if state := readCatalogSchedule(t, f); state.Deferred != now.Add(time.Hour).Unix() || state.Daily != now.Unix() || state.Weekly != now.Unix() {
+		t.Fatalf("paused repair lost schedule: %+v", state)
+	}
+	metadataReviewExec(t, f.server.db, `DELETE FROM app_setting WHERE key=?`, catalogMaintenanceSetting)
+	f.server.catalogNow = func() time.Time { return now.Add(time.Hour) }
+	dispatchCatalog(t, f)
+	waitCatalogSyncSettled(t, f)
+	if countCatalogSyncRuns(t, f) != 2 || countQueuedFullJobs(t, f) != 0 {
+		t.Fatal("preflight resource pause consumed the repair attempt")
+	}
+	dispatchCatalog(t, f)
+	if countQueuedFullJobs(t, f) != 1 {
+		t.Fatal("completed repair did not release weekly full")
 	}
 }
 

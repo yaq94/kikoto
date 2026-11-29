@@ -1186,6 +1186,16 @@ clears and advances `weekly_due_at` only when the run in
 marker so the next tick creates one replacement. One source never runs a full
 generation and a directory sync at the same time.
 
+A pending full that settles as `partial` gets one directory-first repair attempt
+for its current generation before the replacement weekly full. The same rule
+applies when `pending_full_run_id` is empty. The full's `summary_json` field
+`catalogWeeklyRepairSyncRunId` identifies that attempt without changing coverage
+or advancing either due boundary. It is committed with the repair's durable job;
+an in-flight sync crossing the weekly boundary also counts. Enqueue-only
+interruptions and resource pauses before job creation do not count. A source
+preflight failure after job creation does count, so it cannot repeat repair on
+every tick. The marker survives expiry of the independent sync workflow history.
+
 ### Catalog episode publication
 
 `source_catalog_episode_pending` maps a staged episode root to its entry, and

@@ -61,7 +61,8 @@ CREATE INDEX source_catalog_schedule_due
    - `pending_full_run_id` 指向的 full 仍为 queued/running：保留标记，直接返回。
    - 该 full 已 succeeded：推进 `weekly_due_at`，清零 `resume_full_pending`、`pending_full_run_id` 和 `deferred_reason`，返回。
    - 该 full 为 failed/cancelled：清空 `pending_full_run_id`，保留 `resume_full_pending=1`，本轮返回，下一轮再创建；不推进 weekly due。
-   - 没有 `pending_full_run_id` 且没有 queued/running full：创建 weekly full，写入 `pending_full_run_id`，保留 `resume_full_pending=1`；创建成功不等于完成，不能提前清标记或推进 weekly due。
+   - 该 full 为 partial 且是当前可复用 generation：先执行一次目录优先维护尝试；`pending_full_run_id` 为空但当前 generation 为 partial 时同样适用。full 的 `summary_json.catalogWeeklyRepairSyncRunId` 与维护 durable job 同事务记录，跨周的在途 sync 也承接本次尝试；只入队未起 worker 的崩溃和执行前资源暂停不计，来源预检查失败但已建立 job 则计。该标记不表示覆盖成功，不推进日／周 due，且不依赖独立 sync 历史的保留。
+   - 没有 `pending_full_run_id` 且没有 queued/running full，并已满足上述 partial 维护尝试：创建 weekly full，写入 `pending_full_run_id`，保留 `resume_full_pending=1`；创建成功不等于完成，不能提前清标记或推进 weekly due。
 5. 否则计算 `effective_due = min(daily_due_at, weekly_due_at)`。`effective_due > now`、`manual_pending=0` 时直接返回；当 `weekly_due_at <= daily_due_at` 且到期时选择 weekly（全量对账），否则选择 daily（目录优先增量）。两者同时到期只创建一个任务。
 6. 没有运行任务时才创建任务；创建失败或事务回滚时不得推进 due。daily/weekly 任务创建后按下列规则推进：
    - daily：`daily_due_at = next 03:00`；weekly 不变。
@@ -107,6 +108,7 @@ CREATE INDEX source_catalog_schedule_due
 - [x] daily 任务创建成功后才推进 `daily_due_at`；已有 sync 或 `errCatalogIndexRunning` 时不推进。`TestCatalogScheduleDailyDueWaitsForSyncCreation`。
 - [x] 诊断接口使用 `catalogadmission.ProbeFiles` 并按来源过滤，且排除 folder 与非当前 generation。`TestCatalogDiagnosticsOversizeCardsUseTheProbeBoundPerSource`。
 - [x] 运行中的 full 遇 weekly 到期把当前 generation 写入 `pending_full_run_id`，成功后推进 weekly、失败保留待重试，不产生第二个 full。`TestCatalogScheduleRunningFullRegistersPendingRun`、`TestCatalogScheduleResumeFullPendingWinsAndClears`、`TestCatalogScheduleFailedResumeFullRetriesWithoutMovingWeekly`。
+- [x] pending full 为 partial 或 pending id 为空时，当前 generation 先维护一次再进行 weekly full；跨周的在途 sync 不重复，未起 worker 的崩溃和执行前暂停不消耗尝试，来源预检查失败保留 durable failed job，独立 sync 历史删除不丢尝试标记。`TestCatalogSchedulePendingPartialRepairsBeforeWeeklyFull`、`TestCatalogSchedulePartialSyncCrossingWeeklyCountsAsRepair`、`TestCatalogScheduleRepairEnqueueCrashRetriesWithoutRevivingRun`、`TestCatalogScheduleRepairPreflightFailureCountsOnce`、`TestCatalogScheduleRepairResourcePauseDoesNotCount`。测试保留 partial 未确认范围及原 due，不代替生产自然 daily 推进验收。
 - [x] 性能计划断言真实执行计划且可失败。`catalog_plan_assert_test.go` 的 `assertNoCatalogFileTableScan` 在 `TestOpenListCatalogBrowseSinglePassPlan`、`TestOpenListCatalogLanguageSearchPlan`、`TestOpenListCatalogShortTranslationSearchPlan`、`TestCatalogPublishQueryPlanStaysDirectoryDriven`、`TestCatalogSplitPlanIgnoresPreviousRevisionFiles` 上全部通过（2026-10-26 复跑）。
 - [x] 42k 卡浏览与 5,001 文件卡拒绝路径的 p95 证据（2 vCPU／3.5 GiB、warm、30 样本）。`104_source_catalog_entry_admission.sql` 把每卡三个有界计数与其 generation 存成一行，文件写入在触发器里失效该行，发布批次与手工快照在写文件的事务内刷新；`catalogEntryAdmittedSQL` 与 `catalogEntryHasAudioSQL` 先读该行，generation 不匹配时回落到实时计数，两条路径共用 `catalogadmission.Decision`。浏览路径的 work 去重改为只对已关联 work 的卡片做分区排名，未登记卡片按自身 id 唯一，搜索路径保留单次排名以维持 rowid 探测。目标机（2 vCPU／3,531 MiB，warm，30 样本，2026-10-27 复测）实测：42,624 卡浏览 p50 185.168 ms、**p95 199.192 ms**、p99 226.981 ms；5,001 文件卡拒绝 p50 0.420 ms、**p95 0.593 ms**、p99 0.596 ms。2026-10-25 的同一路径为 p95 523.334 ms。证据：`.kikoto-work/reports/catalog-42k-perf.json`（改进前）、发布记录中的 catalog-42k 报告（路径不入库）。
 - [x] 096 激活期间系列详情/成员 tracks 不可见，publication 切换后才可见；系列详情与列表使用同一 D-16 成员过滤。`TestCatalogSeriesHidesPendingPublicationUntilItIsPublished`、`TestCatalogAdmissionSeriesFiltersEveryMember`。
