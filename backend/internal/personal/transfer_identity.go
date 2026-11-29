@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 // errExportParentConflict marks a persisted episode parent that cannot be
@@ -400,6 +402,10 @@ func registerCatalogTransferWork(ctx context.Context, tx *sql.Tx, w BackupWork, 
 	if linked.Valid {
 		return linked.Int64, nil
 	}
+	finishCredits, err := translation.WatchEntryCreditsTx(ctx, tx, catalogID)
+	if err != nil {
+		return 0, err
+	}
 	id, err := insertTransferWork(ctx, tx, code, title, w.Identity.Kind)
 	if err != nil {
 		return 0, err
@@ -410,7 +416,7 @@ func registerCatalogTransferWork(ctx context.Context, tx *sql.Tx, w BackupWork, 
 	if err = adoptEpisodeParentFromMembership(ctx, tx, id); err != nil {
 		return 0, err
 	}
-	return id, nil
+	return id, finishCredits()
 }
 
 // adoptEpisodeParentFromMembership records the one series a catalog episode
@@ -440,8 +446,14 @@ func adoptEpisodeParentFromMembership(ctx context.Context, tx *sql.Tx, workID in
 	if err != nil || problem != "" {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE work SET parent_work_id=? WHERE id=? AND parent_work_id IS NULL`, seriesWork, workID)
-	return err
+	finishCredits, err := translation.WatchWorkCreditsTx(ctx, tx, workID, seriesWork)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE work SET parent_work_id=? WHERE id=? AND parent_work_id IS NULL`, seriesWork, workID); err != nil {
+		return err
+	}
+	return finishCredits()
 }
 
 // liveTransferCatalogEntryTx follows retirement aliases to the card that still
@@ -474,6 +486,10 @@ func registerSeriesTransferWork(ctx context.Context, tx *sql.Tx, w BackupWork, s
 	if linked.Valid {
 		return linked.Int64, nil
 	}
+	finishCredits, err := translation.WatchSeriesCreditsTx(ctx, tx, seriesID)
+	if err != nil {
+		return 0, err
+	}
 	id, err := insertTransferWork(ctx, tx, "", title, "series")
 	if err != nil {
 		return 0, err
@@ -484,7 +500,7 @@ func registerSeriesTransferWork(ctx context.Context, tx *sql.Tx, w BackupWork, s
 	if err = adoptSeriesIdentityRefs(ctx, tx, id, seriesID, w.Identity, false); err != nil {
 		return 0, err
 	}
-	return id, nil
+	return id, finishCredits()
 }
 
 func insertTransferWork(ctx context.Context, tx *sql.Tx, code, title, kind string) (int64, error) {

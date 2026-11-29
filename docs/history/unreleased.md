@@ -26,6 +26,16 @@ series.
   rebuilding; target-language search includes only current translations.
 - Translations are cached per source text, model, and template, with bounded
   concurrency, queueing, and storage.
+- Published credit changes retire affected model translations and retry budgets,
+  including shared-source series, restored episodes, metadata updates and
+  retained catalog aliases. Native and unrelated translations remain available.
+  Old in-flight responses cannot replace the current protection set; publication
+  cleanup preserves newly generated replacements.
+- Large series read protected credit evidence in bounded batches without repeating
+  parent and episode work reads. Prefill shares unchanged sidecar evidence across
+  languages and rechecks source readability before queued calls and writes.
+- Startup isolates malformed persisted credit evidence per work, keeps its prior
+  projection and retry state, and continues processing valid works.
 - Mini cards keep original-text and retry controls beside the title, with
   separate touch targets and keyboard focus recovery when native text arrives.
 - A manual background translation pause survives disk checks and completion of

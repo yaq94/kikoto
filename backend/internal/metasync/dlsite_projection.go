@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/yexca/kikoto/backend/internal/dlsite"
 	"github.com/yexca/kikoto/backend/internal/metadatatags"
 	"github.com/yexca/kikoto/backend/internal/remotemetadata"
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 // DLsiteMetadataVariant is the language-scoped title/tag projection captured
@@ -104,6 +107,7 @@ func ProjectDLsiteMetadata(ctx context.Context, db *sql.DB, priorities []string)
 	if err := db.QueryRowContext(ctx, "SELECT COALESCE(MAX(id),0) FROM work").Scan(&frontier); err != nil {
 		return err
 	}
+	var deferredErr error
 	for cursor := int64(0); cursor < frontier; {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
@@ -111,8 +115,13 @@ func ProjectDLsiteMetadata(ctx context.Context, db *sql.DB, priorities []string)
 		}
 		next, err := projectMetadataBatch(ctx, tx, cursor, frontier, priorities)
 		if err != nil {
-			_ = tx.Rollback()
-			return err
+			if _, isolated := err.(*metadataProjectionInputError); !isolated {
+				_ = tx.Rollback()
+				return err
+			}
+			if deferredErr == nil {
+				deferredErr = err
+			}
 		}
 		if err := tx.Commit(); err != nil {
 			return err
@@ -121,6 +130,9 @@ func ProjectDLsiteMetadata(ctx context.Context, db *sql.DB, priorities []string)
 			break
 		}
 		cursor = next
+	}
+	if deferredErr != nil {
+		return deferredErr
 	}
 	final, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -135,6 +147,12 @@ func ProjectDLsiteMetadata(ctx context.Context, db *sql.DB, priorities []string)
 	}
 	return final.Commit()
 }
+
+// metadataProjectionInputError is returned only after the rest of a batch
+// succeeds. Its writes can commit, while the global completion stays pending.
+type metadataProjectionInputError struct{ error }
+
+func (e *metadataProjectionInputError) Unwrap() error { return e.error }
 
 func projectMetadataBatch(ctx context.Context, tx *sql.Tx, cursor, frontier int64, priorities []string) (int64, error) {
 	rows, err := tx.QueryContext(ctx, "SELECT id FROM work WHERE id>? AND id<=? ORDER BY id LIMIT 64", cursor, frontier)
@@ -158,13 +176,31 @@ func projectMetadataBatch(ctx context.Context, tx *sql.Tx, cursor, frontier int6
 	if closeErr != nil {
 		return cursor, closeErr
 	}
+	var deferredErr error
 	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT metadata_work_projection"); err != nil {
+			return cursor, err
+		}
 		if err := ProjectWorkMetadataTagsTx(ctx, tx, id, priorities); err != nil {
+			var syntax *json.SyntaxError
+			var valueType *json.UnmarshalTypeError
+			if !errors.As(err, &syntax) && !errors.As(err, &valueType) {
+				return cursor, err
+			}
+			if _, rollbackErr := tx.ExecContext(ctx, "ROLLBACK TO metadata_work_projection"); rollbackErr != nil {
+				return cursor, errors.Join(err, rollbackErr)
+			}
+			slog.Warn("metadata projection deferred", "work_id", id, "error", err)
+			if deferredErr == nil {
+				deferredErr = &metadataProjectionInputError{fmt.Errorf("project metadata for work %d: %w", id, err)}
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "RELEASE metadata_work_projection"); err != nil {
 			return cursor, err
 		}
 		cursor = id
 	}
-	return cursor, nil
+	return cursor, deferredErr
 }
 
 // BackfillMetadataTags resumes safely after an interrupted start. Completion is
@@ -341,7 +377,7 @@ func projectDLsiteMetadataFamilyTx(ctx context.Context, tx *sql.Tx, logicalID in
 
 // ProjectWorkMetadataTagsTx composes provider selection and shared-tag changes
 // in the caller's transaction, including works without any provider snapshot.
-func ProjectWorkMetadataTagsTx(ctx context.Context, tx *sql.Tx, workID int64, priorities []string) error {
+func ProjectWorkMetadataTagsTx(ctx context.Context, tx *sql.Tx, workID int64, priorities []string) (projectionErr error) {
 	sourceID := workID
 	var logicalID int64
 	err := tx.QueryRowContext(ctx, "SELECT logical_work_id FROM work_edition WHERE work_id=?", workID).Scan(&logicalID)
@@ -365,6 +401,17 @@ func ProjectWorkMetadataTagsTx(ctx context.Context, tx *sql.Tx, workID int64, pr
 		if workID == canonicalID {
 			selected = chooseDLsiteTagSourceVariant(variants)
 			if title := strings.TrimSpace(chooseDLsiteMetadataVariant(variants, priorities).Title); title != "" {
+				finishCredits, err := translation.WatchWorkCreditsTx(ctx, tx, workID)
+				if err != nil {
+					return err
+				}
+				// Compare names after the complete projection, including successful
+				// early returns. Remote-only reconciliation owns its separate watch.
+				defer func() {
+					if projectionErr == nil {
+						projectionErr = finishCredits()
+					}
+				}()
 				if _, err := tx.ExecContext(ctx, "UPDATE work SET title=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND title<>?", title, workID, title); err != nil {
 					return err
 				}

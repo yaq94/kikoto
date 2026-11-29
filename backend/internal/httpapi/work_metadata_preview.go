@@ -16,6 +16,7 @@ import (
 	"github.com/yexca/kikoto/backend/internal/kikoeru"
 	"github.com/yexca/kikoto/backend/internal/metadatatags"
 	"github.com/yexca/kikoto/backend/internal/remotemetadata"
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 // workMetadataPreviewValues is the safe, normalized subset shown by the
@@ -464,6 +465,10 @@ func (s *Server) applyPreviewManualOverrides(ctx context.Context, workID, userID
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	finishCredits, err := translation.WatchWorkCreditsTx(ctx, tx, workID)
+	if err != nil {
+		return err
+	}
 	for field := range fields {
 		if field == "tags" {
 			continue
@@ -490,6 +495,9 @@ func (s *Server) applyPreviewManualOverrides(ctx context.Context, workID, userID
 		if err := metadatatags.SetOverridesTx(ctx, tx, workID, overrides, userID); err != nil {
 			return err
 		}
+	}
+	if err = finishCredits(); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

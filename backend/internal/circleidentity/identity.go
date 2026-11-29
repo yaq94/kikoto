@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 var ErrInvalid = errors.New("invalid circle identity change")
@@ -105,6 +107,10 @@ func RenameTx(ctx context.Context, tx *sql.Tx, id int64, name string) error {
 	if len(name) > 512 {
 		return ErrInvalid
 	}
+	finishCredits, err := translation.WatchPartyCreditsTx(ctx, tx, id)
+	if err != nil {
+		return err
+	}
 	result, err := tx.ExecContext(ctx, "UPDATE party SET manual_name=?,display_name=CASE WHEN ?<>'' THEN ? ELSE provider_name END,sort_name=LOWER(CASE WHEN ?<>'' THEN ? ELSE provider_name END),updated_at=CURRENT_TIMESTAMP WHERE id=?", name, name, name, name, name, id)
 	if err != nil {
 		return err
@@ -113,7 +119,10 @@ func RenameTx(ctx context.Context, tx *sql.Tx, id int64, name string) error {
 	if err == nil && n == 0 {
 		return sql.ErrNoRows
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return finishCredits()
 }
 func AddAliasTx(ctx context.Context, tx *sql.Tx, id int64, alias string) error {
 	alias = strings.TrimSpace(alias)

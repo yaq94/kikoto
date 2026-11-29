@@ -390,7 +390,7 @@ func translationCurrentRowSQL(alias, language string) string {
 	if language == translation.SourceHant {
 		return alias + `.origin='native'`
 	}
-	return `(` + alias + `.origin='native' OR (` + alias + `.origin='model' AND ` + alias + `.config_key=?))`
+	return `(` + alias + `.origin='native' OR (` + alias + `.origin='model' AND ` + alias + `.config_key=? AND NOT ` + translation.CommittedCreditModelSQL(alias) + `))`
 }
 
 // translationCorpusCoverageFor computes the operator view and the prefill
@@ -418,6 +418,7 @@ func (s *Server) translationCorpusCoverageFor(ctx context.Context, cfg translati
 			FROM corpus c CROSS JOIN languages l
 			LEFT JOIN content_translation ct ON ct.entity_kind=c.entity_kind AND ct.entity_id=c.entity_id
 				AND ct.field=c.field AND ct.language IN (l.language, CASE WHEN l.language='zh-Hant' THEN 'zh-Hans' END)
+					AND NOT `+translation.CommittedCreditModelSQL("ct")+`
 			LEFT JOIN translation_prefill_failure f ON f.entity_kind=c.entity_kind AND f.entity_id=c.entity_id
 				AND f.field=c.field AND f.language=l.language AND f.config_key=?
 				AND f.source_hash=`+translationSourceHashFunction+`(c.source_text)
@@ -525,7 +526,7 @@ func translationPersistentCorpusSQL(alias string) string {
 			  AND ((` + alias + `.field='title' AND ` + alias + `.source_text=w.title)
 			    OR (` + alias + `.field='description' AND ` + alias + `.source_text=w.description))
 			  AND (` + alias + `.origin='native' OR (` + alias + `.origin='model' AND ` + alias + `.config_key=?))))
-		)`)
+		) AND NOT ` + translation.CommittedCreditModelSQL(alias))
 }
 
 func (s *Server) clearTranslationPrefillFailures(ctx context.Context, item translationCorpusItem, configKey string) error {
@@ -536,8 +537,16 @@ func (s *Server) clearTranslationPrefillFailures(ctx context.Context, item trans
 }
 
 func (s *Server) recordTranslationPrefillFailure(ctx context.Context, item translationCorpusItem, configKey string, cause error) (int64, error) {
+	tx, release, err := beginTxWithDatabaseBusyRetry(ctx, s.db)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	if err := translation.CheckCreditSnapshot(ctx, tx); err != nil {
+		return 0, err
+	}
 	var attempts int64
-	err := s.db.QueryRowContext(ctx, `INSERT INTO translation_prefill_failure(
+	err = tx.QueryRowContext(ctx, `INSERT INTO translation_prefill_failure(
 		entity_kind,entity_id,field,language,config_key,source_hash,attempts,next_retry_at,last_error)
 		VALUES(?,?,?,?,?,?,1,datetime('now','+1 minute'),?)
 		ON CONFLICT(entity_kind,entity_id,field,language,config_key,source_hash) DO UPDATE SET
@@ -550,6 +559,9 @@ func (s *Server) recordTranslationPrefillFailure(ctx context.Context, item trans
 		RETURNING attempts`,
 		item.EntityKind, item.EntityID, item.Field, item.Language, configKey,
 		translationSourceHash(item.SourceText), errorText(cause)).Scan(&attempts)
+	if err == nil {
+		err = tx.Commit()
+	}
 	return attempts, err
 }
 

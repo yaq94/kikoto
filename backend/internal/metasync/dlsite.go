@@ -17,6 +17,7 @@ import (
 	"github.com/yexca/kikoto/backend/internal/metadatatags"
 	"github.com/yexca/kikoto/backend/internal/outbound"
 	"github.com/yexca/kikoto/backend/internal/sqlutil"
+	"github.com/yexca/kikoto/backend/internal/translation"
 	"github.com/yexca/kikoto/backend/internal/workflow"
 )
 
@@ -1122,6 +1123,10 @@ func (s *DLsiteSyncer) applyProduct(ctx context.Context, workID int64, product d
 		}
 		return tx.Commit()
 	}
+	finishCredits, err := translation.WatchWorkCreditsTx(ctx, tx, workID)
+	if err != nil {
+		return err
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO work_external_id (work_id, provider_id, id_type, external_id, url, is_primary)
@@ -1205,6 +1210,9 @@ func (s *DLsiteSyncer) applyProduct(ctx context.Context, workID int64, product d
 		return err
 	}
 	if err := recordSyncOutcome(ctx, tx, workID, providerID, "metadata", "succeeded"); err != nil {
+		return err
+	}
+	if err := finishCredits(); err != nil {
 		return err
 	}
 

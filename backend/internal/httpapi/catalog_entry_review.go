@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/yexca/kikoto/backend/internal/sqlutil"
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 // errCatalogEntryUnavailable marks an entry whose published files never
@@ -93,17 +94,23 @@ func ensureCatalogEntryWork(ctx context.Context, tx *sql.Tx, entry catalogEntry,
 // linkCatalogEntryWork records the resolved identity on the entry and keeps the
 // source presence row in step, so a later list or mark reads the same work.
 func linkCatalogEntryWork(ctx context.Context, tx *sql.Tx, entry catalogEntry, workID int64, availability string) error {
+	finishCredits, err := translation.WatchEntryCreditsTx(ctx, tx, entry.ID)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, "UPDATE source_catalog_entry SET work_id=? WHERE id=?", workID, entry.ID); err != nil {
 		return err
 	}
-	if entry.SourceID == 0 {
-		return nil
+	if entry.SourceID != 0 {
+		if err := upsertCatalogReviewPresence(ctx, tx, entry, workSourcePresence{
+			WorkID: workID, FileSourceID: entry.SourceID, PresenceType: sourcePresenceTypeRemoteSource,
+			RemoteID: fmt.Sprint(entry.ID), RemoteCode: entry.PrimaryCode, Availability: availability,
+			RawJSON: mustJSON(map[string]any{"catalogEntryId": entry.ID}),
+		}); err != nil {
+			return err
+		}
 	}
-	return upsertCatalogReviewPresence(ctx, tx, entry, workSourcePresence{
-		WorkID: workID, FileSourceID: entry.SourceID, PresenceType: sourcePresenceTypeRemoteSource,
-		RemoteID: fmt.Sprint(entry.ID), RemoteCode: entry.PrimaryCode, Availability: availability,
-		RawJSON: mustJSON(map[string]any{"catalogEntryId": entry.ID}),
-	})
+	return finishCredits()
 }
 
 // insertWorkWithEdition creates a work and the single-edition identity every

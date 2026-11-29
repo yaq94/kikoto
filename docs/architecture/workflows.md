@@ -286,8 +286,12 @@ manually added shared tags unless the opt-in
 [remote metadata fallback](#remote-metadata-fallback) uses their source. Stored
 snapshots fill missing dictionary cells, never replace learned names, and never
 guess a request language.
-Invalid or over-limit input is skipped as a whole with protected logging, so one
-work cannot permanently block startup backfill or an otherwise valid tag edit.
+Invalid or over-limit input is isolated to its work with protected logging, so one
+work cannot prevent other works from being projected. Malformed persisted credit
+evidence rolls back that work's projection; SQL and cancellation errors abort the
+batch. A shared-tag backfill with malformed evidence keeps
+`metadata_projection_pending` and its failed repair status until a successful
+retry.
 
 Core workflow definitions, startup triggers, and changed-snapshot projections
 run before independent server-lifetime background repairs: shared-tag backfill,

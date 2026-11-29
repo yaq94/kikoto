@@ -493,29 +493,37 @@ func (s *Server) translationPrefillItems(ctx context.Context, cfg translation.Co
 	type itemTask struct {
 		item translationCorpusItem
 		key  string
+		ctx  context.Context
 	}
 	tasks := make([]itemTask, 0, len(items))
 	written := 0
 	failures := map[string]error{}
 	var failureMu sync.Mutex
-	recordFailure := func(item translationCorpusItem, err error) {
+	recordFailure := func(failureCtx context.Context, item translationCorpusItem, err error) {
 		if err == nil {
 			return
+		}
+		if !translation.CreditsChanged(err) {
+			if _, recordErr := s.recordTranslationPrefillFailure(failureCtx, item, configKey, err); recordErr != nil {
+				if translation.CreditsChanged(recordErr) {
+					err = recordErr
+				} else {
+					err = errors.Join(err, fmt.Errorf("record translation prefill failure: %w", recordErr))
+				}
+			}
 		}
 		failureMu.Lock()
 		failures[translationPrefillItemKey(item)] = err
 		failureMu.Unlock()
-		// The persisted attempt count is the retry budget. A failed write of the
-		// failure row is itself surfaced on the next pass by the missing row.
-		_, _ = s.recordTranslationPrefillFailure(ctx, item, configKey, err)
 	}
 	type protectedNames struct {
-		once  sync.Once
-		names []string
-		err   error
+		once     sync.Once
+		snapshot translation.CreditNamesSnapshot
+		err      error
 	}
 	namesLoaded := map[string]*protectedNames{}
 	for _, item := range items {
+		itemCtx := translationPrefillSourceContext(ctx, item)
 		detected := translation.DetectSourceLanguage(item.SourceText)
 		if detected == translation.SourceHant {
 			// A Traditional source is authored text. Store it once as native so a
@@ -527,11 +535,11 @@ func (s *Server) translationPrefillItems(ctx context.Context, cfg translation.Co
 			row := contentTranslationRow{CacheKey: key, EntityKind: item.EntityKind, EntityID: item.EntityID,
 				Field: item.Field, Language: translation.SourceHant, SourceText: item.SourceText,
 				TranslatedText: item.SourceText, Origin: "native"}
-			cacheStatus, err := s.saveContentTranslations(ctx, []contentTranslationRow{row})
+			cacheStatus, err := s.saveContentTranslations(itemCtx, []contentTranslationRow{row})
 			if err != nil {
-				recordFailure(hantItem, err)
+				recordFailure(itemCtx, hantItem, err)
 			} else if cacheStatus != contentTranslationStored {
-				recordFailure(hantItem, errTranslationCachePaused)
+				recordFailure(itemCtx, hantItem, errTranslationCachePaused)
 			} else {
 				written++
 			}
@@ -547,18 +555,18 @@ func (s *Server) translationPrefillItems(ctx context.Context, cfg translation.Co
 			row := contentTranslationRow{CacheKey: key, EntityKind: item.EntityKind, EntityID: item.EntityID,
 				Field: item.Field, Language: nativeLanguage, SourceText: item.SourceText,
 				TranslatedText: item.SourceText, Origin: "native"}
-			cacheStatus, err := s.saveContentTranslations(ctx, []contentTranslationRow{row})
+			cacheStatus, err := s.saveContentTranslations(itemCtx, []contentTranslationRow{row})
 			if err != nil {
-				recordFailure(item, err)
+				recordFailure(itemCtx, item, err)
 				continue
 			}
 			if cacheStatus != contentTranslationStored {
-				recordFailure(item, errTranslationCachePaused)
+				recordFailure(itemCtx, item, errTranslationCachePaused)
 				continue
 			}
 			written++
 			if err := s.clearTranslationPrefillFailures(ctx, item, configKey); err != nil {
-				recordFailure(item, err)
+				recordFailure(itemCtx, item, err)
 			}
 			continue
 		}
@@ -566,7 +574,7 @@ func (s *Server) translationPrefillItems(ctx context.Context, cfg translation.Co
 			// A native Traditional row is authored content, never a model lane.
 			continue
 		}
-		tasks = append(tasks, itemTask{item: item, key: key})
+		tasks = append(tasks, itemTask{item: item, key: key, ctx: itemCtx})
 	}
 	if len(tasks) == 0 {
 		return written, failures, nil
@@ -600,33 +608,34 @@ func (s *Server) translationPrefillItems(ctx context.Context, cfg translation.Co
 			}
 			mu.Unlock()
 			names.once.Do(func() {
-				names.names, names.err = s.translationPrefillProtectedNames(ctx, task.item.EntityKind, task.item.EntityID)
+				names.snapshot, names.err = translation.LoadCreditNamesSnapshot(ctx, s.db, task.item.EntityKind, task.item.EntityID)
 			})
 			if names.err != nil {
-				recordFailure(task.item, names.err)
+				recordFailure(task.ctx, task.item, names.err)
 				return
 			}
 			target := translationTarget{modelLanguage: task.item.Language}
-			text, translateErr := s.translateInBackground(ctx, cfg, task.key, names.names, task.item.SourceText, target)
+			taskCtx := names.snapshot.ForField(task.ctx, task.item.SourceText)
+			text, translateErr := s.translateInBackground(taskCtx, cfg, task.key, names.snapshot.Names, task.item.SourceText, target)
 			if translateErr != nil {
-				recordFailure(task.item, translateErr)
+				recordFailure(taskCtx, task.item, translateErr)
 				return
 			}
 			row := contentTranslationRow{CacheKey: task.key, EntityKind: task.item.EntityKind,
 				EntityID: task.item.EntityID, Field: task.item.Field, Language: task.item.Language,
 				SourceText: task.item.SourceText, TranslatedText: text, Origin: "model",
 				ConfigKey: configKey, Model: cfg.Model, TemplateVersion: translation.TemplateVersion}
-			cacheStatus, saveErr := s.saveContentTranslations(ctx, []contentTranslationRow{row})
+			cacheStatus, saveErr := s.saveContentTranslations(taskCtx, []contentTranslationRow{row})
 			if saveErr != nil {
-				recordFailure(task.item, saveErr)
+				recordFailure(taskCtx, task.item, saveErr)
 				return
 			}
 			if cacheStatus != contentTranslationStored {
-				recordFailure(task.item, errTranslationCachePaused)
+				recordFailure(taskCtx, task.item, errTranslationCachePaused)
 				return
 			}
 			if err := s.clearTranslationPrefillFailures(ctx, task.item, configKey); err != nil {
-				recordFailure(task.item, err)
+				recordFailure(taskCtx, task.item, err)
 				return
 			}
 			mu.Lock()
@@ -638,30 +647,34 @@ func (s *Server) translationPrefillItems(ctx context.Context, cfg translation.Co
 	return written, failures, nil
 }
 
-// translationPrefillProtectedNames applies the same circle/cast protection as
-// an interactive request. A failure is returned so the item waits for a retry
-// instead of sending a published name to the model.
-func (s *Server) translationPrefillProtectedNames(ctx context.Context, kind string, id int64) ([]string, error) {
-	switch kind {
+// A page can wait behind earlier items or queued model work. Source-backed
+// items recheck their readable source at dispatch and inside every write guard;
+// work metadata remains independent of file-source enablement.
+func translationPrefillSourceContext(ctx context.Context, item translationCorpusItem) context.Context {
+	var from, selector string
+	switch item.EntityKind {
 	case "entry":
-		entry, _, err := s.loadSourceCatalogEntry(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		return s.catalogEntryProtectedNames(ctx, entry)
+		from = `source_catalog_entry e`
+		selector = `e.id=?`
 	case "series":
-		return s.catalogSeriesProtectedNames(ctx, id)
+		from = `catalog_series_member m JOIN source_catalog_entry e ON e.id=m.catalog_entry_id`
+		selector = `m.series_id=?`
 	default:
-		work, err := s.loadWorkDetail(ctx, 0, id, false)
-		if err != nil {
-			return nil, err
-		}
-		names := translationProtectedNames(append([]string{work.Circle}, work.VoiceActors...), work.Title, work.Description)
-		for _, credit := range work.VoiceCredits {
-			names = append(names, credit.DisplayName)
-		}
-		return names, nil
+		return ctx
 	}
+	query := publishedCatalogSQL(`SELECT EXISTS(SELECT 1 FROM ` + from + `
+		JOIN file_source src ON src.id=e.file_source_id
+		WHERE ` + selector + ` AND src.enabled=1 AND src.source_type=?)`)
+	return translation.WithCreditScopeCheck(ctx, func(checkCtx context.Context, db translation.CreditQuerier) error {
+		var readable bool
+		if err := db.QueryRowContext(checkCtx, query, item.EntityID, sourceTypeOpenList).Scan(&readable); err != nil {
+			return err
+		}
+		if !readable {
+			return &translation.Error{Code: "translation_content_changed", Message: "Reload the content before translating."}
+		}
+		return nil
+	})
 }
 
 // getTranslationPrefill serves the operator view.

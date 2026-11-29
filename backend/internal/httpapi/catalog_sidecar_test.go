@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yexca/kikoto/backend/internal/config"
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 func TestCatalogSidecarParsesLabelledCreditsOnly(t *testing.T) {
@@ -822,13 +823,13 @@ func TestCatalogSidecarNameNormalizationIsNotSampleSpecific(t *testing.T) {
 		"Example Voice":        "Example Voice",
 	}
 	for raw, want := range cases {
-		got := trimCatalogSidecarBrackets(raw)
+		got := translation.NormalizeCreditName(raw)
 		if got != want {
 			t.Fatalf("trim(%q)=%q want %q", raw, got, want)
 		}
 	}
 	// A bracket that belongs to the middle of the name stays.
-	if got := trimCatalogSidecarBrackets("Example (CV) Voice"); got != "Example (CV) Voice" {
+	if got := translation.NormalizeCreditName("Example (CV) Voice"); got != "Example (CV) Voice" {
 		t.Fatalf("middle bracket was rewritten: %q", got)
 	}
 }

@@ -103,8 +103,8 @@ func TestSharedTagTranslationReusesOneVocabularyEntry(t *testing.T) {
 		VALUES('tag-source','work',1,'tag','zh-Hans','耳かき','采耳','model',?,'m','t')`, configKey); err != nil {
 		t.Fatal(err)
 	}
-	value, ok := s.sharedTagTranslation(context.Background(), "tag", "zh-Hans", "耳かき", configKey)
-	if !ok || value != "采耳" {
+	value, ok, err := s.sharedTagTranslation(context.Background(), "tag", "zh-Hans", "耳かき", configKey)
+	if err != nil || !ok || value != "采耳" {
 		t.Fatalf("shared tag translation = %q, %v", value, ok)
 	}
 	// The memo answers the second call without a query; deleting the row proves
@@ -112,10 +112,10 @@ func TestSharedTagTranslationReusesOneVocabularyEntry(t *testing.T) {
 	if _, err := db.Exec(`DELETE FROM content_translation`); err != nil {
 		t.Fatal(err)
 	}
-	if value, ok = s.sharedTagTranslation(context.Background(), "tag", "zh-Hans", "耳かき", configKey); !ok || value != "采耳" {
+	if value, ok, err = s.sharedTagTranslation(context.Background(), "tag", "zh-Hans", "耳かき", configKey); err != nil || !ok || value != "采耳" {
 		t.Fatalf("memoized tag translation = %q, %v", value, ok)
 	}
-	if _, ok = s.sharedTagTranslation(context.Background(), "title", "zh-Hans", "耳かき", configKey); ok {
+	if _, ok, err = s.sharedTagTranslation(context.Background(), "title", "zh-Hans", "耳かき", configKey); err != nil || ok {
 		t.Fatal("a title must not reuse a tag translation")
 	}
 }

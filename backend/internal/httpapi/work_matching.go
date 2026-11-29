@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 var errWorkMatchingBusy = errors.New("matching is busy")
@@ -576,7 +578,14 @@ func (s *Server) matchWork(ctx context.Context, subject associationSubject, acto
 		// A published product code is authoritative evidence. Persist the link
 		// so the catalog card joins the registered work in lists and searches;
 		// reading through the code alone left a duplicate card behind.
+		finishCredits, err := translation.WatchEntryCreditsTx(ctx, tx.Tx, subject.ID)
+		if err != nil {
+			return result, err
+		}
 		if _, err = tx.ExecContext(ctx, `UPDATE source_catalog_entry SET work_id=? WHERE id=? AND work_id IS NULL`, result.Target.ID, subject.ID); err != nil {
+			return result, err
+		}
+		if err := finishCredits(); err != nil {
 			return result, err
 		}
 	}

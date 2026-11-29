@@ -10,6 +10,7 @@ import (
 
 	"github.com/yexca/kikoto/backend/internal/dlsite"
 	"github.com/yexca/kikoto/backend/internal/metadatatags"
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 // Fields recorded in work_metadata_field_source.
@@ -62,12 +63,19 @@ func ReconcileWorkTx(ctx context.Context, tx *sql.Tx, workID int64) (Result, err
 	if err != nil {
 		return Result{}, err
 	}
+	finishCredits, err := translation.WatchWorkCreditsTx(ctx, tx, workID)
+	if err != nil {
+		return Result{}, err
+	}
 	result := Result{HigherPriority: higher, Settings: settings}
 	if err := applyFields(ctx, tx, workID, inputs, higher); err != nil {
 		return Result{}, err
 	}
 	if higher {
-		return result, ClearTx(ctx, tx, workID)
+		if err := ClearTx(ctx, tx, workID); err != nil {
+			return Result{}, err
+		}
+		return result, finishCredits()
 	}
 	if err := applyCircle(ctx, tx, workID, inputs, settings); err != nil {
 		return Result{}, err
@@ -80,7 +88,7 @@ func ReconcileWorkTx(ctx context.Context, tx *sql.Tx, workID int64) (Result, err
 			}
 		}
 	}
-	return result, nil
+	return result, finishCredits()
 }
 
 // ClearTx removes every remote provenance row of a work. DLsite metadata or
@@ -312,5 +320,8 @@ func applyCircle(ctx context.Context, tx *sql.Tx, workID int64, inputs []snapsho
 			return err
 		}
 	}
-	return RecordFieldTx(ctx, tx, workID, FieldCircle, providerID)
+	if err := RecordFieldTx(ctx, tx, workID, FieldCircle, providerID); err != nil {
+		return err
+	}
+	return nil
 }

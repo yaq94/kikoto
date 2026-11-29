@@ -208,27 +208,7 @@ func (s *Server) blockUnadmittedCatalogRootTx(ctx context.Context, tx *sql.Tx, s
 // mismatch falls back to counting the live rows. Both arms call
 // catalogadmission.Decision, so the fast and slow paths cannot disagree.
 func catalogEntryAdmittedSQL(alias string) string {
-	return fmt.Sprintf(`(
-			%[2]s AND COALESCE(
-				(SELECT admission.audio>0 AND admission.files<=%[3]d
-					AND NOT (admission.non_audio>%[4]d AND admission.audio<%[5]d)
-				 FROM source_catalog_entry_admission admission
-				 WHERE admission.catalog_entry_id=%[1]s.id AND admission.generation=%[1]s.last_seen_generation),
-				(SELECT live.audio>0 AND live.files<=%[3]d
-					AND NOT (live.non_audio>%[4]d AND live.audio<%[5]d)
-				 FROM (SELECT
-					(SELECT count(*) FROM (SELECT 1 FROM source_catalog_file af
-						WHERE af.catalog_entry_id=%[1]s.id AND af.kind<>'folder'
-						  AND af.observed_generation=%[1]s.last_seen_generation LIMIT %[6]d)) AS files,
-					(SELECT count(*) FROM (SELECT 1 FROM source_catalog_file aaf
-						WHERE aaf.catalog_entry_id=%[1]s.id AND aaf.kind='audio'
-						  AND aaf.observed_generation=%[1]s.last_seen_generation LIMIT %[5]d)) AS audio,
-					(SELECT count(*) FROM (SELECT 1 FROM source_catalog_file anf
-						WHERE anf.catalog_entry_id=%[1]s.id AND anf.kind<>'audio' AND anf.kind<>'folder'
-						  AND anf.observed_generation=%[1]s.last_seen_generation LIMIT %[7]d)) AS non_audio) AS live)
-			))`, alias, catalogEntryPendingSQL(alias),
-		catalogadmission.ProbeFiles, catalogadmission.ProbeNonAudio, catalogadmission.ProbeAudio,
-		catalogadmission.ProbeFiles+1, catalogadmission.ProbeNonAudio+1)
+	return catalogadmission.AdmittedSQL(alias)
 }
 
 // catalogEntryAdmission is the structured answer for one card id. The counts

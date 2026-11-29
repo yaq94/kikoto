@@ -117,7 +117,7 @@ func (s *Server) translateContent(w http.ResponseWriter, r *http.Request) {
 			// A stale selection is a client conflict, not a successful answer:
 			// the caller has to reload instead of rendering outdated text.
 			if public.Code == "translation_content_changed" {
-				writeAPIError(w, http.StatusConflict, public.Code, public.Message, false)
+				writeAPIError(w, http.StatusConflict, public.Code, public.Message, true)
 				return
 			}
 			writeJSON(w, http.StatusOK, result)
@@ -159,7 +159,11 @@ func (s *Server) contentTranslationVersion(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
-	return contentTranslationVersionForConfig(cfg)
+	epoch, err := translation.CreditEpoch(ctx, s.db)
+	if err != nil {
+		return ""
+	}
+	return contentTranslationVersionForConfig(cfg) + "|credits:" + strconv.FormatInt(epoch, 10)
 }
 
 func contentTranslationVersionForConfig(cfg translation.Config) string {
@@ -169,9 +173,8 @@ func contentTranslationVersionForConfig(cfg translation.Config) string {
 
 // translateContentField is the shared body of the single and batch endpoints.
 // The status it returns is one of original, existing, native or translated.
-// resolveTranslationResource turns a work code into the work id the rest of the
-// path expects. The single and batch endpoints share it so both apply the same
-// identity rules.
+// resolveTranslationResource resolves work-code selectors. Catalog resolution
+// belongs to the shared field read so source failures retain its error contract.
 func (s *Server) resolveTranslationResource(ctx context.Context, in contentTranslationRequest) (contentTranslationRequest, error) {
 	if in.SeriesID <= 0 && in.CatalogEntryID <= 0 && in.WorkID <= 0 && in.SourceID <= 0 && in.Code != "" {
 		identity, err := s.resolveWorkCodeIdentity(ctx, in.Code)
@@ -197,10 +200,21 @@ func (s *Server) translationWorkReadable(ctx context.Context, workID int64) (boo
 	return eligible, nil
 }
 
-func (s *Server) translateContentField(ctx context.Context, in contentTranslationRequest) (contentTranslationResponse, string, error) {
+func (s *Server) translateContentField(ctx context.Context, in contentTranslationRequest) (response contentTranslationResponse, status string, resultErr error) {
 	cfg, err := translation.NewStore(s.db).Load(ctx)
 	if err != nil {
 		return contentTranslationResponse{}, "", err
+	}
+	epoch, err := translation.CreditEpoch(ctx, s.db)
+	if err != nil {
+		return contentTranslationResponse{}, "", err
+	}
+	if in.SeriesID <= 0 && in.CatalogEntryID > 0 {
+		entry, _, err := s.loadSourceCatalogEntry(ctx, in.CatalogEntryID)
+		if err != nil {
+			return contentTranslationResponse{}, "", err
+		}
+		in.CatalogEntryID = entry.ID
 	}
 	field, err := s.loadTranslationField(ctx, in)
 	if err != nil {
@@ -211,11 +225,18 @@ func (s *Server) translateContentField(ctx context.Context, in contentTranslatio
 		return contentTranslationResponse{}, "", &translation.Error{Code: "translation_content_changed", Message: "Reload the content before translating."}
 	}
 	field.Names = translationProtectedNames(field.Names, text)
+	kind, entityID, entityKey := translationEntity(in)
+	ctx = translation.WithCreditSnapshot(ctx, kind, entityID, field.Names, text)
+	defer func() {
+		if resultErr == nil && in.Language != "origin" {
+			resultErr = translation.CheckCreditSnapshot(ctx, s.db)
+		}
+	}()
 	original := field.Original
 	if original == "" {
 		original = text
 	}
-	result := contentTranslationResponse{Text: text, Original: original, Language: in.Language, Version: contentTranslationVersionForConfig(cfg)}
+	result := contentTranslationResponse{Text: text, Original: original, Language: in.Language, Version: contentTranslationVersionForConfig(cfg) + "|credits:" + strconv.FormatInt(epoch, 10)}
 	if in.Language == "origin" {
 		result.Text = original
 		return result, "original", nil
@@ -242,7 +263,6 @@ func (s *Server) translateContentField(ctx context.Context, in contentTranslatio
 			return result, "translated", nil
 		}
 	}
-	kind, entityID, entityKey := translationEntity(in)
 	if kind == "" {
 		// A source-level field has its own display cache, outside the searchable
 		// content_translation corpus.

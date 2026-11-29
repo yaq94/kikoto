@@ -175,8 +175,11 @@ snapshot changed since that record, in bounded batches; a new snapshot whose
 projection input is unchanged, such as a new sales count, writes nothing but
 the record. Triggers drop a record when a credit or circle relation is removed
 or reassigned, or when the work's imported circle catalog row changes, so the
-next pass restores what the snapshot still declares. A projection never removes
-a credit its snapshot does not name. `party_metadata_snapshot` keeps the two
+next pass restores what the snapshot still declares. Malformed persisted evidence
+leaves the work's existing projection and marker unchanged, records a protected
+error, and permits other works to proceed. Repairing that evidence allows the
+same snapshot to be retried. A projection never removes a credit its snapshot
+does not name. `party_metadata_snapshot` keeps the two
 latest snapshots per circle and provider, as `metadata_snapshot` does per work.
 
 `metadata_snapshot_card_summary` holds one compact, versioned card summary per

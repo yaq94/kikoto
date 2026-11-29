@@ -135,6 +135,9 @@ func shortTranslationBranch(target DisplaySearchTarget, arm ShortSearchArm) (str
 	}
 	branch += ` AND instr(ct.translated_text, ?) > 0`
 	args = append(args, needle)
+	if arm.EntityKind == "entry" || arm.EntityKind == "series" {
+		branch += ` AND NOT ` + translation.CommittedCreditModelSQL("ct")
+	}
 	return branch, args
 }
 
