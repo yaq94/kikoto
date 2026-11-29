@@ -29,6 +29,7 @@ func ProtectedNames(names []string, texts ...string) []string {
 
 // NamesFromLabels shares release-credit cleanup with the sidecar reader. The
 // caller supplies the labels its public text format explicitly declares.
+// Distinct spellings are retained for exact-text name protection.
 func NamesFromLabels(body string, patterns []*regexp.Regexp) []string {
 	seen := map[string]bool{}
 	var names []string
@@ -38,9 +39,8 @@ func NamesFromLabels(body string, patterns []*regexp.Regexp) []string {
 				continue
 			}
 			for _, name := range splitCreditNames(match[1]) {
-				key := strings.ToLower(name)
-				if !seen[key] {
-					seen[key] = true
+				if !seen[name] {
+					seen[name] = true
 					names = append(names, name)
 				}
 			}

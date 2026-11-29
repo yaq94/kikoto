@@ -484,9 +484,9 @@ func (s *Server) Routes() http.Handler {
 		mux, apiFirstResponseBudget, slowFirstResponsePatterns,
 	))
 	if strings.TrimSpace(s.cfg.StaticDir) == "" {
-		return withBrowserSecurityHeaders(withGzip(apiHandler))
+		return observeCatalogSchedulingRequests(withBrowserSecurityHeaders(withGzip(apiHandler)), mux)
 	}
-	return withBrowserSecurityHeaders(withGzip(s.staticAppHandler(apiHandler)))
+	return observeCatalogSchedulingRequests(withBrowserSecurityHeaders(withGzip(s.staticAppHandler(apiHandler))), mux)
 }
 
 const (

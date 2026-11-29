@@ -114,17 +114,21 @@ export function useCatalogWorkDetail(id: number, viewerId: number | undefined, c
   const loadFolder = async (folderPath: string) => {
     const scope = currentRequest();
     if (!scope) return;
+    const version = directoryRead.current;
     try {
       const result = await api.getCatalogTracks(scope.id, { path: folderPath, depth: 1 }, scope.controller.signal);
-      if (isCurrent(scope)) setTracks((current) => mergeCatalogTracks(current, folderPath, result.tracks));
+      if (isCurrent(scope) && directoryRead.current === version) {
+        setTracks((current) => mergeCatalogTracks(current, folderPath, result.tracks));
+      }
     } catch {
-      if (isCurrent(scope)) setFailed(true);
+      if (isCurrent(scope) && directoryRead.current === version) setFailed(true);
     }
   };
   const saveReview = async (patch: PersonalReviewPatch) => {
     const scope = currentRequest();
     const result = await api.updateCatalogReview(id, patch);
     if (scope && isCurrent(scope)) {
+      entryRead.current += 1;
       setEntry((current) => (current ? { ...current, ...result } : current));
     }
     return result;

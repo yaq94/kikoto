@@ -56,6 +56,54 @@ func TestContentTranslationCatalogTitleProtectsExplicitCreditsWithoutSidecar(t *
 	}
 }
 
+func TestContentTranslationCatalogTitleProtectsEveryCreditSpelling(t *testing.T) {
+	const title = "おやすみ【CV: Example Voice】【CV: EXAMPLE VOICE】"
+	var calls atomic.Int32
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var input struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input.Messages) != 1 {
+			t.Error("invalid model request")
+			return
+		}
+		prompt := input.Messages[0].Content
+		for _, name := range []string{"Example Voice", "EXAMPLE VOICE"} {
+			if strings.Contains(prompt, name) {
+				t.Errorf("explicit credit spelling %q was sent to the model", name)
+			}
+		}
+		_, text, ok := strings.Cut(prompt, "\n\n")
+		if !ok {
+			t.Error("model prompt has no source text")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{
+			"message": map[string]string{"content": strings.ReplaceAll(text, "おやすみ", "听见音乐")}, "finish_reason": "stop",
+		}}})
+	}))
+	defer model.Close()
+	s, host, admin, listener := translationHTTPFixture(t)
+	seedPrefillCard(t, s, 1, title)
+	configurePrefillModel(t, host, admin, model.URL)
+	for _, test := range []struct{ language, text, cache string }{
+		{"zh-cn", "听见音乐【CV: Example Voice】【CV: EXAMPLE VOICE】", "stored"},
+		{"zh-tw", "聽見音樂【CV: Example Voice】【CV: EXAMPLE VOICE】", "hit"},
+	} {
+		body := mustCreditJSON(t, map[string]any{"catalogEntryId": 1, "field": "title", "text": title, "language": test.language})
+		result := translationRequest(t, host, listener, "POST", "/api/content-translations", string(body), 200)
+		if result["text"] != test.text || result["cacheStatus"] != test.cache || result["original"] != title {
+			t.Errorf("%s title lost its published credit spellings: %#v", test.language, result)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Errorf("model calls=%d; want one shared Simplified translation", calls.Load())
+	}
+}
+
 func TestContentTranslationCreditProtocolRebuildsLegacyModelCorpus(t *testing.T) {
 	const title = "おやすみ】(CV示例声优甲)"
 	var calls atomic.Int32

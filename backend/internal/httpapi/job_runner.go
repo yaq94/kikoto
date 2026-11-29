@@ -52,7 +52,11 @@ func (s *Server) StartJobRunner(ctx context.Context) {
 	}()
 
 	var workers sync.WaitGroup
-	workers.Add(5)
+	workers.Add(6)
+	go func() {
+		defer workers.Done()
+		runCatalogObservationHeartbeat(ctx)
+	}()
 	go func() {
 		defer workers.Done()
 		s.runLocalMediaProbeWorker(ctx)
