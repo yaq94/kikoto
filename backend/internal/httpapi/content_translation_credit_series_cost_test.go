@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yexca/kikoto/backend/internal/catalogadmission"
 	"github.com/yexca/kikoto/backend/internal/config"
 	"github.com/yexca/kikoto/backend/internal/storage"
 	"github.com/yexca/kikoto/backend/internal/testfixture"
@@ -225,6 +226,60 @@ func TestSeriesCreditResolverKeepsProjectedAndInheritedCircles(t *testing.T) {
 	}
 }
 
+func TestSeriesCreditMembersSeekSharedIdentity(t *testing.T) {
+	db := openMigratedTestDB(t)
+	seedCreditCostSeries(t, db, 3)
+	query := `SELECT id FROM (` + catalogadmission.SeriesMembersSQL(false) + `)`
+	plan := strings.Join(queryPlan(t, db, query, 1), "\n")
+	if strings.Contains(plan, "MATERIALIZE shared_work_identity") {
+		t.Fatalf("member identity lookup materializes the whole library:\n%s", plan)
+	}
+	if !strings.Contains(plan, "SEARCH identity USING INTEGER PRIMARY KEY") {
+		t.Fatalf("member identity lookup does not seek its work id:\n%s", plan)
+	}
+	read := func(want []int64) {
+		t.Helper()
+		for _, published := range []bool{false, true} {
+			for _, projection := range []string{`SELECT id FROM (` + catalogadmission.SeriesMembersSQL(published) + `)`, catalogadmission.SeriesMemberIDsSQL(published)} {
+				rows, err := db.Query(projection, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var ids []int64
+				for rows.Next() {
+					var id int64
+					if err := rows.Scan(&id); err != nil {
+						t.Fatal(err)
+					}
+					ids = append(ids, id)
+				}
+				if err := rows.Err(); err != nil {
+					t.Fatal(err)
+				}
+				if err := rows.Close(); err != nil {
+					t.Fatal(err)
+				}
+				slices.Sort(ids)
+				if !slices.Equal(ids, want) {
+					t.Fatalf("series members=%v, want %v", ids, want)
+				}
+			}
+		}
+	}
+	// Unassociated works keep their own identity, including duplicate entries.
+	metadataReviewExec(t, db, `UPDATE source_catalog_entry SET work_id=1 WHERE id=2`)
+	read([]int64{1, 3})
+	// A shared identity uses the available peer even when it sorts later.
+	metadataReviewExec(t, db, `INSERT INTO shared_association(id,operation,status,version,fingerprint,snapshot_json)
+		VALUES(1,'link','completed','example','example','{}');
+		INSERT INTO shared_identity_member(work_id,identity_work_id,operation_id) VALUES(1,1,1),(3,1,1);
+		UPDATE source_catalog_entry SET availability_status='missing' WHERE id IN (1,2)`)
+	read([]int64{3})
+	// An unlinked entry keeps its separate negative entry identity.
+	metadataReviewExec(t, db, `UPDATE source_catalog_entry SET work_id=NULL WHERE id=2`)
+	read([]int64{2, 3})
+}
+
 func TestSeriesCreditResolverUsesHeldWriterForMissingEntityGuard(t *testing.T) {
 	db := openMigratedTestDB(t)
 	db.SetMaxOpenConns(1)
@@ -267,6 +322,7 @@ func TestSeriesCreditResolverRejectsMalformedEvidence(t *testing.T) {
 		{"sidecar", `UPDATE source_catalog_entry SET work_id=NULL,sidecar_json='{' WHERE id=1`, "decode catalog credit evidence"},
 		{"snapshot", `UPDATE metadata_snapshot SET snapshot_json='{' WHERE work_id=1`, "decode work credit snapshot"},
 		{"product", `UPDATE metadata_snapshot SET snapshot_json='{"product":[]}' WHERE work_id=1`, "decode work credit product"},
+		{"product language editions", `UPDATE metadata_snapshot SET snapshot_json='{"product":{"language_editions":false}}' WHERE work_id=1`, "decode work credit product"},
 		{"manual", `INSERT INTO work_manual_override(work_id,field_name,value_json) VALUES(1,'voice_actors','{')`, "decode manual credit evidence"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -278,5 +334,26 @@ func TestSeriesCreditResolverRejectsMalformedEvidence(t *testing.T) {
 				t.Fatalf("malformed %s error=%v, want %q", scenario.name, err, scenario.want)
 			}
 		})
+	}
+}
+
+func TestSeriesCreditResolverRevalidatesRepeatedSnapshots(t *testing.T) {
+	db := openMigratedTestDB(t)
+	seedCreditCostSeries(t, db, 3)
+	ctx := context.Background()
+	names, err := translation.LoadCreditNames(ctx, db, "series", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = translation.WithCreditSnapshot(ctx, "series", 1, names, "Example Series")
+	// A changed full payload must be decoded even if its name fields match a
+	// previously decoded member. Invalid non-credit product fields still fail.
+	metadataReviewExec(t, db, `UPDATE metadata_snapshot SET snapshot_json='{"product":{"maker_name":"Example Circle","creaters":{"voice_by":[{"name":"Example Voice"}]},"language_editions":false}}' WHERE work_id=2`)
+	if err := translation.CheckCreditSnapshot(ctx, db); err == nil || !strings.Contains(err.Error(), "decode work credit product") {
+		t.Fatalf("guard accepted malformed changed snapshot: %v", err)
+	}
+	metadataReviewExec(t, db, `UPDATE metadata_snapshot SET snapshot_json='{"product":{"maker_name":"Example Changed Circle"}}' WHERE work_id=2`)
+	if err := translation.CheckCreditSnapshot(ctx, db); !translation.CreditsChanged(err) {
+		t.Fatalf("guard accepted changed snapshot names: %v", err)
 	}
 }

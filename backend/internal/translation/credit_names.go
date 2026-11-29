@@ -268,7 +268,7 @@ func loadSeriesCreditNames(ctx context.Context, db CreditQuerier, id int64, publ
 	if err := db.QueryRowContext(ctx, `SELECT title,work_id FROM `+series+` WHERE id=?`, id).Scan(&title, &workID); err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT id FROM (`+catalogadmission.SeriesMembersSQL(published)+`)`, id)
+	rows, err := db.QueryContext(ctx, catalogadmission.SeriesMemberIDsSQL(published), id)
 	if err != nil {
 		return nil, err
 	}
@@ -399,6 +399,10 @@ func loadWorkCreditBatch(ctx context.Context, db CreditQuerier, ids []int64) ([]
 		return nil, err
 	}
 	works := make(map[int64]*workCreditEvidence, len(ids))
+	// Editions can retain identical provider payloads. Reuse only an exactly
+	// equal, fully decoded snapshot within this bounded batch. Work projections
+	// and overrides remain independent, and every guard reads current rows.
+	snapshots := make(map[string]*workCreditEvidence, len(ids))
 	err = forCreditRows(ctx, db, `SELECT w.id,w.title,w.description,
 		COALESCE((SELECT m.snapshot_json FROM metadata_snapshot m JOIN metadata_provider p ON p.id=m.provider_id
 		 WHERE m.work_id=w.id AND p.code='dlsite' ORDER BY m.fetched_at DESC,m.id DESC LIMIT 1),'')
@@ -408,11 +412,21 @@ func loadWorkCreditBatch(ctx context.Context, db CreditQuerier, ids []int64) ([]
 		if err := rows.Scan(&id, &title, &description, &snapshot); err != nil {
 			return err
 		}
-		evidence, err := decodeWorkCreditEvidence(title, description, circles[id], snapshot)
-		if err == nil {
-			works[id] = evidence
+		provider, ok := snapshots[snapshot]
+		if !ok {
+			var err error
+			provider, err = decodeWorkCreditEvidence("", "", "", snapshot)
+			if err != nil {
+				return err
+			}
+			snapshots[snapshot] = provider
 		}
-		return err
+		circle := circles[id]
+		if circle == "" {
+			circle = provider.circle
+		}
+		works[id] = &workCreditEvidence{circle: circle, actors: slices.Clone(provider.actors), texts: []string{title, description}}
+		return nil
 	})
 	if err != nil {
 		return nil, err
