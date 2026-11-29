@@ -1,6 +1,6 @@
 # 26 号工单集成复验
 
-集成分支 `codex/kikoto-nov18-acceptance`，基线 `55458f0e8137abf4581d350673e21b631d3e8f6f`。本页登记 2026-11-18 至 2026-11-29 的分阶段证据。生产为 `b49e2d9f`；集成代码候选为 `64301752eb8a9356f0cd2903b7cb928eb8899eb6`，全部验收仍未闭环。正式验收须绑定生成镜像的同一提交。对照见[复审基线](26-live-review-baseline.md)。
+集成分支 `codex/kikoto-nov18-acceptance`，基线 `55458f0e8137abf4581d350673e21b631d3e8f6f`。本页登记 2026-11-18 至 2026-11-29 的分阶段证据。生产为 `b49e2d9f`；集成代码候选为 `25b9bdcb2523509e889df6bfb548e693aaed6bab`，全部验收仍未闭环。正式验收须绑定生成镜像的同一提交。对照见[复审基线](26-live-review-baseline.md)。
 
 | 路径 | 当前集成工作区的证据 |
 | --- | --- |
@@ -82,5 +82,14 @@
 - 同版 Linux race 契约复验的 3 项顶层测试通过，包耗时 34.977 秒、退出 0，覆盖发布窗口、九类准入场景的评价及翻译一致性、共享系列合并拆分后的署名刷新。完整原始日志 `resume-netns-race.log`、`resume-contract-race.log`、`resume-static.log` 保存在仓库外；本轮通过相同代码哈希核实这些证据，未重复执行 5,000 成员 race 压测。
 - 集成树使用 Go 1.26.11、Node 24.19.0 重新执行 `make backend-format backend-vet`，退出 0。定向执行 `TestCatalogSeriesAdmissionMatchesReviewAndTranslation`、`TestSeriesCreditMembersSeekSharedIdentity`、`TestSeriesCreditResolverRevalidatesRepeatedSnapshots`，3 项顶层测试及九类准入分支通过，包耗时 3.507 秒、退出 0；差异检查通过。证据文档独立提交，提交前敏感信息扫描通过，退出 0。
 - `22d26969` 至 `e9ac229e` 的双轴审查维持零未决发现。本次固定差异 `771a9170...64301752` 的独立增量审查也通过：Standards 轴文档规范违反和指定代码异味均为零，Spec 轴 missing、partial、wrong、scope creep 均为零；原始审查记录为仓库外 `final-standards.md` 和 `final-spec.md`。工单 26 保持开放；5,000 成员的这次通过不代替完整候选同 SHA Full CI、镜像、部署及线上验收，本轮没有触发 CI 或部署。
+
+## 11 月 29 日 partial 周恢复目录维护复验与集成
+
+- 干净的集成分支从 `8170f8016e052348dedbaec97cf00523173b367f` 快进到 `9687b2039dffcf3a5559a755b7c3f98458c8269f`，包含实现 `3e2e85f7`。本次五个文件在实现提交、合并提交、集成 HEAD 与集成工作区的 Git blob 逐一相同；既有系列性能文件保持合并后的内容。`git diff --check 8170f801..HEAD` 通过。
+- 当前可复用的周全量 generation 为 `partial` 时，replacement weekly full 之前安排一次目录优先维护。`catalogWeeklyRepairSyncRunId` 将真实尝试绑定到相同 `syncRunId`、相同 `probeGeneration` 的 durable job；仅入队后崩溃或执行前资源暂停不消耗尝试，建立 job 后的来源预检查失败计入一次尝试。跨周的在途同步可以计入该次尝试；被 scan 引用的 full 保留 marker，独立 sync 历史的 retention 清理不删除该证据。
+- 尝试记录不表示目录覆盖成功，也不推进 daily / weekly due；partial 未确认范围保持 unknown。只有成功的全量覆盖推进周边界。该语义覆盖 crash、资源暂停、预检查失败、retention 与跨周场景；发布后的取消及 hold 结算由 `25b9bdcb` 的三分支回归验证。
+- 原实现的六条红灯覆盖 pending 已登记或已清除、普通周恢复、仅入队后崩溃、来源预检查失败及资源暂停，包耗时 5.873 秒、退出 1；跨周在途同步重复 repair 的独立红灯为 2.462 秒、退出 1。正式审查补充的取消与低空间清理窗口均复现 marker 为零且 `ResumeFull=false`，包耗时 2.125 秒、退出 1。修复提交 `25b9bdcb2523509e889df6bfb548e693aaed6bab` 只在生命周期结算阶段清除运行期 publication resource guard，并记录 marker 写入错误；扫描、发布和清理继续使用原资源检查。
+- 来源树行为回归包耗时 121.707 秒，关键场景 race 为 55.401 秒，合并后定向回归为 16.596 秒；三份原始日志及后台任务终态均已读回，退出 0。来源格式、vet 和敏感信息扫描退出 0；初次文档命令由 Node 22 的 engine 不匹配阻断，失败记录保留。集成树使用 Node 24.19.0 执行 `make -o frontend-install frontend-docs`，文档脚本 1 项测试、136 份公开 Markdown 链接、5 种文档语言及 11 个用户页面检查均通过，退出 0；没有重装依赖。集成树使用 Go 1.26.11、Node 24.19.0 的 `make backend-format backend-vet` 退出 0，日志保存在仓库外 `integration-partial-static.log`。没有重复整套 backend 或 5,000 成员 race。
+- 本次固定差异 `64301752...b7393a8b` 的独立 Spec 轴为零新增发现；Standards 轴发现一项 P2：取消或资源暂停时，结算事务继承运行期 guard，拒绝写入 marker，但 sync 仍终结。原始记录为仓库外 `nov29-index-settlement/final-spec.md` 和 `final-standards.md`。以 `9687b203` 为基准的两文件修复增量已获 Spec 零发现。该增量为 `25b9bdcb`，集成树快进合入且保留既有验收记录。Go 1.26.11 下，发布后取消、低空间、维护三分支以及跨周复用、执行前资源暂停定向回归通过，包耗时 6.189 秒、退出 0；来源树同组三项顶层测试的 race 包耗时 36.935 秒、退出 0，作业命令、终态及完整输出已核对。集成树 `make backend-format backend-vet` 退出 0，`VERSION` 与迁移目录无改动。完整候选的双轴报告仍须绑定冻结提交。工单 26 保持开放，完整候选同 SHA Full CI、镜像、部署及线上自然每日增量和全部 AC 仍待验收；本轮没有触发 CI 或部署。
 
 实际端点、会话、真实样本与完整运维证据保存在仓库外受限目录。当前剩余门禁为上述缺陷整改及审查、新 SHA 的 Full CI 和镜像、部署后的无暂停索引与自然每日增量、组合负载、IAB 功能及全部 AC 的当前候选证据。
