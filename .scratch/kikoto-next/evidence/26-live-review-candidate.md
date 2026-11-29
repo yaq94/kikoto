@@ -81,6 +81,6 @@
 - Go 1.26.11 的隔离 Linux race 实测中，1,000 成员冷请求为 3.539645 秒、177 条 SQL，热缓存为 1.458571 秒、73 条 SQL；5,000 成员冷请求为 13.792256 秒、677 条 SQL，热缓存为 5.620912 秒、273 条 SQL。每种规模的累计模型调用均为一次，冷请求写入缓存、热请求命中。原 15 秒请求预算和 256 / 768 条 SQL 阈值保持不变；该日志的 7 项顶层测试通过，包耗时 95.752 秒、退出 0。
 - 同版 Linux race 契约复验的 3 项顶层测试通过，包耗时 34.977 秒、退出 0，覆盖发布窗口、九类准入场景的评价及翻译一致性、共享系列合并拆分后的署名刷新。完整原始日志 `resume-netns-race.log`、`resume-contract-race.log`、`resume-static.log` 保存在仓库外；本轮通过相同代码哈希核实这些证据，未重复执行 5,000 成员 race 压测。
 - 集成树使用 Go 1.26.11、Node 24.19.0 重新执行 `make backend-format backend-vet`，退出 0。定向执行 `TestCatalogSeriesAdmissionMatchesReviewAndTranslation`、`TestSeriesCreditMembersSeekSharedIdentity`、`TestSeriesCreditResolverRevalidatesRepeatedSnapshots`，3 项顶层测试及九类准入分支通过，包耗时 3.507 秒、退出 0；差异检查通过。证据文档独立提交，提交前敏感信息扫描通过，退出 0。
-- `22d26969` 至 `e9ac229e` 的双轴审查维持零未决发现，本次四文件增量仍需独立 Standards / Spec 双轴复核。工单 26 保持开放；5,000 成员的这次通过不代替完整候选同 SHA Full CI、镜像、部署及线上验收，本轮没有触发 CI 或部署。
+- `22d26969` 至 `e9ac229e` 的双轴审查维持零未决发现。本次固定差异 `771a9170...64301752` 的独立增量审查也通过：Standards 轴文档规范违反和指定代码异味均为零，Spec 轴 missing、partial、wrong、scope creep 均为零；原始审查记录为仓库外 `final-standards.md` 和 `final-spec.md`。工单 26 保持开放；5,000 成员的这次通过不代替完整候选同 SHA Full CI、镜像、部署及线上验收，本轮没有触发 CI 或部署。
 
 实际端点、会话、真实样本与完整运维证据保存在仓库外受限目录。当前剩余门禁为上述缺陷整改及审查、新 SHA 的 Full CI 和镜像、部署后的无暂停索引与自然每日增量、组合负载、IAB 功能及全部 AC 的当前候选证据。
