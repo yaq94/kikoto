@@ -673,6 +673,62 @@ func TestCatalogSchedulePartialSyncCrossingWeeklyCountsAsRepair(t *testing.T) {
 	}
 }
 
+func TestCatalogScheduleCommittedRepairSettlesAcrossCancellationAndPause(t *testing.T) {
+	for _, stop := range []string{"cancel", "low-disk", "maintenance"} {
+		t.Run(stop, func(t *testing.T) {
+			f, generation, weekly := pendingPartialCatalogFixture(t)
+			now := weekly.Add(-time.Minute)
+			f.server.catalogNow = func() time.Time { return now }
+			setCatalogScheduleTestState(t, f, catalogScheduleState{Daily: weekly.Unix(), Weekly: weekly.Unix()})
+			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), catalogIndexNoPacingKey{}, true))
+			defer cancel()
+			stopped := false
+			f.server.catalogDiskSpace = func(string) (diskSpaceSnapshot, error) {
+				var committed bool
+				if err := f.server.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM source_catalog_publication WHERE file_source_id=? AND state='committed')`, f.sourceID(t)).Scan(&committed); err != nil {
+					return diskSpaceSnapshot{}, err
+				}
+				// The guard checks resources before cleanup's write transaction.
+				// Stop only after publication is durable, without a scheduler tick.
+				if committed {
+					stopped = true
+					now = weekly
+					switch stop {
+					case "cancel":
+						cancel()
+					case "low-disk":
+						return diskSpaceSnapshot{Available: 0}, nil
+					case "maintenance":
+						metadataReviewExec(t, f.server.db, `INSERT INTO app_setting(key,value_json) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, catalogMaintenanceSetting,
+							mustJSON(catalogMaintenanceState{Until: now.Add(30 * time.Minute), Reason: "synthetic hold"}))
+					}
+				}
+				return diskSpaceSnapshot{Available: 10 << 30}, nil
+			}
+			runID, err := f.server.runCatalogIncrementalSync(ctx, f.sourceID(t), false)
+			if !stopped || (stop == "cancel" && err == nil) || (stop != "cancel" && err != nil) {
+				t.Fatalf("cleanup stop=%s reached=%v error=%v", stop, stopped, err)
+			}
+			var marker int64
+			var fullStatus string
+			if err = f.server.db.QueryRow(`SELECT COALESCE(json_extract(summary_json,'$.catalogWeeklyRepairSyncRunId'),0),status FROM workflow_run WHERE id=?`, generation).Scan(&marker, &fullStatus); err != nil {
+				t.Fatal(err)
+			}
+			state := readCatalogSchedule(t, f)
+			if marker != runID || !state.ResumeFull || fullStatus != "partial" || state.Daily != weekly.Unix() || state.Weekly != weekly.Unix() {
+				t.Fatalf("committed repair lost settlement after %s: marker=%d run=%d status=%s schedule=%+v", stop, marker, runID, fullStatus, state)
+			}
+			f.server.catalogDiskSpace = func(string) (diskSpaceSnapshot, error) { return diskSpaceSnapshot{Available: 10 << 30}, nil }
+			metadataReviewExec(t, f.server.db, `DELETE FROM app_setting WHERE key=?`, catalogMaintenanceSetting)
+			now = weekly.Add(time.Hour)
+			dispatchCatalog(t, f)
+			if countCatalogSyncRuns(t, f) != 1 || countQueuedFullJobs(t, f) != 1 {
+				t.Fatal("settled committed repair repeated instead of queuing weekly full")
+			}
+		})
+	}
+}
+
 func pendingPartialCatalogFixture(t *testing.T) (catalogIndexFixture, int64, time.Time) {
 	t.Helper()
 	tree := newCatalogSyncTestTree()

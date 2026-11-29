@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path"
 	"strings"
 	"time"
@@ -255,7 +256,9 @@ func (s *Server) executeCatalogIncrementalSync(ctx context.Context, runID, sourc
 		if state.DirsProbed == 0 && state.DirsListed == 0 && runErr == nil && status == "succeeded" {
 			state.Note = appendCatalogSyncNote(state.Note, "no non-leaf directories were probed")
 		}
-		settle := context.WithoutCancel(ctx)
+		// Lifecycle state must settle even when publication's resource guard
+		// stopped cleanup after its marker committed.
+		settle := context.WithValue(context.WithoutCancel(ctx), catalogPublicationResourceGuardKey{}, (func() error)(nil))
 		// A pending publication is recoverable work even when dispatch already
 		// advanced today's boundary. Reuse the existing schedule and its hold
 		// deadline so a restart or low-space pause does not wait another day.
@@ -273,7 +276,9 @@ func (s *Server) executeCatalogIncrementalSync(ctx context.Context, runID, sourc
 		// refuses while a sync holds the lease. When the weekly boundary came
 		// due during this run, leave one pending bit for the scheduler to
 		// consume after the lease is gone.
-		_ = s.markCatalogResumeFullAfterSync(settle, sourceID, runID)
+		if err := s.markCatalogResumeFullAfterSync(settle, sourceID, runID); err != nil {
+			slog.Error("settle catalog weekly repair", "sourceId", sourceID, "syncRunId", runID, "error", err)
+		}
 		_ = s.finishCatalogSyncRun(settle, runID, status, state)
 	}()
 
