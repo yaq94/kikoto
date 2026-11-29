@@ -210,7 +210,7 @@ func (s *Server) dispatchCatalogUpdate(ctx context.Context, sourceID int64, now 
 		if err = clearCatalogManualPendingTx(ctx, tx.Tx, sourceID); err != nil {
 			return err
 		}
-		return s.dispatchCatalogSync(ctx, tx, sourceID)
+		return s.dispatchCatalogSync(ctx, tx, sourceID, "resume")
 	} else if !errors.Is(resumeErr, sql.ErrNoRows) {
 		return resumeErr
 	}
@@ -287,7 +287,7 @@ func (s *Server) dispatchCatalogUpdate(ctx context.Context, sourceID int64, now 
 				return err
 			}
 		}
-		return s.dispatchCatalogSync(ctx, tx, sourceID)
+		return s.dispatchCatalogSync(ctx, tx, sourceID, "weekly-recovery")
 	}
 	if weeklySelected {
 		queued, queueErr := s.enqueueSourceCatalogIndexTx(ctx, tx.Tx, sourceID, options, "interval", true)
@@ -367,12 +367,18 @@ func (s *Server) dispatchCatalogSyncWithSchedule(ctx context.Context, tx *catalo
 			return err
 		}
 	}
-	return s.commitCatalogSyncDispatch(ctx, tx, syncID, sourceID)
+	reason := "daily-due"
+	if manualPending {
+		reason = "manual-pending"
+	} else if weeklyDue {
+		reason = "weekly-recovery"
+	}
+	return s.commitCatalogSyncDispatch(ctx, tx, syncID, sourceID, reason)
 }
 
 // dispatchCatalogSync creates the directory-first writer for an existing
 // generation. A lost race to another sync leaves the due boundary untouched.
-func (s *Server) dispatchCatalogSync(ctx context.Context, tx *catalogWriteTx, sourceID int64) error {
+func (s *Server) dispatchCatalogSync(ctx context.Context, tx *catalogWriteTx, sourceID int64, reason string) error {
 	syncID, err := enqueueCatalogSyncTx(ctx, tx.Tx, sourceID, false)
 	if err != nil {
 		if errors.Is(err, errCatalogIndexRunning) {
@@ -383,7 +389,7 @@ func (s *Server) dispatchCatalogSync(ctx context.Context, tx *catalogWriteTx, so
 	if syncID == 0 {
 		return tx.Commit()
 	}
-	return s.commitCatalogSyncDispatch(ctx, tx, syncID, sourceID)
+	return s.commitCatalogSyncDispatch(ctx, tx, syncID, sourceID, reason)
 }
 
 // dispatchCatalogManual consumes one manual request without moving the daily or
@@ -415,7 +421,7 @@ func (s *Server) dispatchCatalogManual(ctx context.Context, tx *catalogWriteTx, 
 	if err = clearCatalogManualPendingTx(ctx, tx.Tx, sourceID); err != nil {
 		return err
 	}
-	return s.commitCatalogSyncDispatch(ctx, tx, syncID, sourceID)
+	return s.commitCatalogSyncDispatch(ctx, tx, syncID, sourceID, "manual-pending")
 }
 
 // catalogResourceBlock evaluates the shared resource policy inside the
@@ -442,10 +448,11 @@ func (s *Server) catalogResourceBlock(ctx context.Context, tx *sql.Tx, options c
 // steps is settled as an interrupted run on the next startup.
 func (s *Server) commitCatalogSyncDispatch(ctx context.Context, tx interface {
 	Commit() error
-}, syncID, sourceID int64) error {
+}, syncID, sourceID int64, reason string) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	catalogObservations.record("scheduler-dispatch", 0, "sourceId", sourceID, "runId", syncID, "reason", reason)
 	if !s.Go(func(background context.Context) {
 		_ = s.executeCatalogIncrementalSync(background, syncID, sourceID)
 	}) {
