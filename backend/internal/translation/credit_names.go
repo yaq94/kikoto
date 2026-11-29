@@ -187,7 +187,9 @@ func decodeWorkCreditEvidence(title, description, circle, snapshot string) (*wor
 		raw = envelope.Product
 	}
 	var product dlsite.Product
-	if err := json.Unmarshal(raw, &product); err != nil {
+	// The public decoder validates the complete product itself. Calling it
+	// directly avoids an additional full JSON validation before its unmarshal.
+	if err := product.UnmarshalJSON(raw); err != nil {
 		return nil, fmt.Errorf("decode work credit product: %w", err)
 	}
 	if evidence.circle == "" {
@@ -244,7 +246,11 @@ func loadSeriesCreditNames(ctx context.Context, db CreditQuerier, id int64, publ
 	// A caller-held transaction also covers write guards. With no preparing
 	// publication, its snapshot proves that the published and live rows agree.
 	// This decision is never retained across resolver calls or writer locks.
-	if _, held := db.(*sql.Tx); held && published {
+	// StmtContext is the database/sql transaction capability, including wrappers
+	// embedding *sql.Tx; a pool or connection does not provide it.
+	if _, held := db.(interface {
+		StmtContext(context.Context, *sql.Stmt) *sql.Stmt
+	}); held && published {
 		var preparing bool
 		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM source_catalog_publication WHERE state='preparing')`).Scan(&preparing); err != nil {
 			return nil, err
@@ -289,7 +295,7 @@ func loadSeriesCreditNames(ctx context.Context, db CreditQuerier, id int64, publ
 		batch := ids[start:min(start+creditNamesBatchSize, len(ids))]
 		in, args := creditBatchParameters(batch)
 		found := 0
-		err := forCreditRows(ctx, db, `SELECT title,work_id,sidecar_json FROM `+entries+` WHERE id IN (`+in+`)`, args, func(rows *sql.Rows) error {
+		err := forCreditRows(ctx, db, `SELECT title,work_id,CASE WHEN work_id IS NULL THEN sidecar_json ELSE '' END FROM `+entries+` WHERE id IN (`+in+`)`, args, func(rows *sql.Rows) error {
 			var title, sidecar string
 			var memberWorkID sql.NullInt64
 			if err := rows.Scan(&title, &memberWorkID, &sidecar); err != nil {
@@ -377,18 +383,32 @@ func forCreditRows(ctx context.Context, db CreditQuerier, query string, args []a
 
 func loadWorkCreditBatch(ctx context.Context, db CreditQuerier, ids []int64) ([]string, error) {
 	in, args := creditBatchParameters(ids)
+	// Filter the windowed circle projection before correlating it with works.
+	// A correlated work_id alone materializes the entire library for each batch.
+	circles := make(map[int64]string, len(ids))
+	err := forCreditRows(ctx, db, `SELECT work_id,display_name FROM work_primary_circle WHERE work_id IN (`+in+`)`, args, func(rows *sql.Rows) error {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return err
+		}
+		circles[id] = name
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
 	works := make(map[int64]*workCreditEvidence, len(ids))
-	err := forCreditRows(ctx, db, `SELECT w.id,w.title,w.description,
-		COALESCE((SELECT display_name FROM work_primary_circle WHERE work_id=w.id),''),
+	err = forCreditRows(ctx, db, `SELECT w.id,w.title,w.description,
 		COALESCE((SELECT m.snapshot_json FROM metadata_snapshot m JOIN metadata_provider p ON p.id=m.provider_id
 		 WHERE m.work_id=w.id AND p.code='dlsite' ORDER BY m.fetched_at DESC,m.id DESC LIMIT 1),'')
 		FROM work w WHERE w.id IN (`+in+`)`, args, func(rows *sql.Rows) error {
 		var id int64
-		var title, description, circle, snapshot string
-		if err := rows.Scan(&id, &title, &description, &circle, &snapshot); err != nil {
+		var title, description, snapshot string
+		if err := rows.Scan(&id, &title, &description, &snapshot); err != nil {
 			return err
 		}
-		evidence, err := decodeWorkCreditEvidence(title, description, circle, snapshot)
+		evidence, err := decodeWorkCreditEvidence(title, description, circles[id], snapshot)
 		if err == nil {
 			works[id] = evidence
 		}

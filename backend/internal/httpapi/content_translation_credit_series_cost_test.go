@@ -198,6 +198,33 @@ func TestSeriesCreditResolverKeepsManualAndProsePrecedence(t *testing.T) {
 	}
 }
 
+func TestSeriesCreditResolverKeepsProjectedAndInheritedCircles(t *testing.T) {
+	db := openMigratedTestDB(t)
+	seedCreditCostSeries(t, db, 3)
+	metadataReviewExec(t, db, `
+		UPDATE metadata_snapshot SET snapshot_json='{"product":{"maker_name":"Example Hidden Maker"}}' WHERE work_id IN (1,2,3);
+		INSERT INTO party(id,display_name) VALUES
+			(1,'Example Overridden Circle'),(2,'Example Projected Circle'),(3,'Example Inherited Circle');
+		INSERT INTO work(id,primary_code,title) VALUES(5,?,'Example Canonical Work');
+		INSERT INTO logical_work(id,canonical_work_id,canonical_code) VALUES(1,5,?);
+		INSERT INTO work_edition(work_id,logical_work_id,primary_code) VALUES(3,1,?);
+		INSERT INTO work_party(work_id,party_id,role,source) VALUES
+			(1,1,'circle','manual_override'),(2,2,'circle','manual_override'),(5,3,'circle','manual_override');
+		INSERT INTO work_manual_override(work_id,field_name,value_json)
+			VALUES(1,'circle','{"name":"Example Manual Circle"}');`,
+		testfixture.WorkCodeAt(4), testfixture.WorkCodeAt(4), testfixture.WorkCodeAt(2))
+	names, err := translation.LoadCreditNames(context.Background(), db, "series", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The canonical work is outside this series and its work batch. Its circle
+	// still belongs to the member edition through the primary-circle projection.
+	want := []string{"Example Circle", "Example Inherited Circle", "Example Manual Circle", "Example Projected Circle", "Example Voice"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("series projected circles=%q, want %q", names, want)
+	}
+}
+
 func TestSeriesCreditResolverUsesHeldWriterForMissingEntityGuard(t *testing.T) {
 	db := openMigratedTestDB(t)
 	db.SetMaxOpenConns(1)
@@ -209,12 +236,12 @@ func TestSeriesCreditResolverUsesHeldWriterForMissingEntityGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx = translation.WithCreditSnapshot(ctx, "series", 1, names, "Example Series")
-	tx, err := db.BeginTx(ctx, nil)
+	tx, release, err := beginTxWithDatabaseBusyRetry(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = tx.Rollback() }()
-	finish, err := translation.WatchSeriesCreditsTx(ctx, tx, 1)
+	defer release()
+	finish, err := translation.WatchSeriesCreditsTx(ctx, tx.Tx, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
