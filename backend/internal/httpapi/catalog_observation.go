@@ -62,7 +62,7 @@ func observeCatalogSchedulingRequests(next http.Handler, mux *http.ServeMux) htt
 		}
 		_, pattern := mux.Handler(r)
 		_, template, _ := strings.Cut(pattern, " ")
-		if !catalogSchedulingPath(template) {
+		if !catalogSchedulingPath(template) && pattern != "POST /api/source-catalog/{id}/refresh" {
 			// Unknown routes/methods can only be rejected or redirected by mux.
 			// Keep attempts within these scopes visible without logging the input.
 			if !catalogSchedulingPath(r.URL.Path) {

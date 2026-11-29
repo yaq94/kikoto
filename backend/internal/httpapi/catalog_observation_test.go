@@ -65,6 +65,7 @@ func TestCatalogObservationRecordsRejectedSchedulingWritesWithoutRequestData(t *
 		{"POST", "/api/workflow-runs/synthetic-secret/retry", "/api/workflow-runs/{id}/retry"},
 		{"DELETE", "/api/workflow-triggers/synthetic-secret", "/api/workflow-triggers/{id}"},
 		{"POST", "/api/catalog/maintenance", "/api/catalog/maintenance"},
+		{"POST", "/api/source-catalog/synthetic-secret/refresh", "/api/source-catalog/{id}/refresh"},
 		{"PATCH", "/api/settings", "/api/settings"},
 		{"POST", "/api/workflow-presets/synthetic-secret/runs", "/api/workflow-presets/{code}/runs"},
 		{"CUSTOM", "/api/remote-sources/synthetic-secret/catalog/index", "/api/scheduling/{unmatched}"},
@@ -99,6 +100,15 @@ func TestCatalogObservationRecordsRejectedSchedulingWritesWithoutRequestData(t *
 	f.handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/remote-sources/1/catalog/index", nil))
 	if len(logs.events(t)) != before {
 		t.Fatal("read-only polling produced a mutation event")
+	}
+	for _, target := range []struct{ method, path string }{
+		{http.MethodPost, "/api/source-catalog/1/playback"},
+		{http.MethodPatch, "/api/source-catalog/1/user-state"},
+	} {
+		f.handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(target.method, target.path, nil))
+	}
+	if len(logs.events(t)) != before {
+		t.Fatal("playback or personal writes entered the scheduling observation scope")
 	}
 }
 

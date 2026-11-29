@@ -94,8 +94,10 @@ causes; a non-forced run alone does not establish automatic daily execution.
 The outer HTTP handler records scheduling writes before authentication and
 records completion when the handler returns. The observed scopes are remote
 sources, file-source configuration, settings including translation prefill,
-catalog maintenance, workflow controls, and library migration. These records
-contain fixed method labels and registered route templates only; unmatched
+catalog maintenance, workflow controls, library migration, and the single-entry
+manual scan at `POST /api/source-catalog/{id}/refresh`. Other source-catalog
+playback and personal-state requests are outside this scope. Records contain
+fixed method labels and registered route templates only; unmatched
 requests use a fixed template. They contain no URL query, supplied path
 segments, headers, request body, source display name, or personal record.
 
