@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/yexca/kikoto/backend/internal/sqlutil"
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 type catalogPublicationKey struct{}
@@ -256,7 +257,15 @@ func (s *Server) commitCatalogPublicationTranslations(ctx context.Context, id in
 				OR EXISTS(SELECT 1 FROM source_catalog_publication_entity WHERE operation_id=? AND entity_kind='entry' AND media_prepared=0)
 				OR EXISTS(SELECT 1 FROM source_catalog_split_retirement WHERE operation_id=?)`, id, id, id).Scan(&pending)
 			if err == nil && !pending {
-				_, err = tx.ExecContext(ctx, `UPDATE source_catalog_publication SET state='committed' WHERE id=? AND state='preparing'`, id)
+				var result sql.Result
+				result, err = tx.ExecContext(ctx, `UPDATE source_catalog_publication SET state='committed' WHERE id=? AND state='preparing'`, id)
+				if err == nil {
+					var changed int64
+					changed, err = result.RowsAffected()
+					if err == nil && changed > 0 {
+						err = translation.NotifyPublicationCreditsTx(ctx, tx.Tx, id)
+					}
+				}
 				if err == nil {
 					if committed, ok := ctx.Value(catalogPublicationCommitKey{}).(func(*sql.Tx) error); ok && committed != nil {
 						err = committed(tx.Tx)
@@ -284,8 +293,12 @@ func (s *Server) commitCatalogPublicationTranslations(ctx context.Context, id in
 // when many adjacent cards have only one cached title each. The marker runs in
 // its own transaction so a new write can invalidate a prepared key before it.
 func prepareCatalogPublicationTranslationBatch(ctx context.Context, tx *catalogWriteTx, operation int64) (bool, error) {
+	if prepared, err := prepareCatalogPublicationCreditPeersTx(ctx, tx.Tx, operation); prepared || err != nil {
+		return prepared, err
+	}
 	const limit = 64
 	var refresh []int64
+	var obsolete []int64
 	prepared := false
 	for keys := 0; keys < limit && len(refresh) < limit; keys++ {
 		var kind string
@@ -299,16 +312,21 @@ func prepareCatalogPublicationTranslationBatch(ctx context.Context, tx *catalogW
 		}
 		prepared = true
 		remaining := limit - len(refresh)
-		rows, err := tx.QueryContext(ctx, `SELECT id FROM content_translation WHERE entity_kind=? AND entity_id=? AND id>? ORDER BY id LIMIT ?`, kind, entityID, cursor, remaining)
+		rows, err := tx.QueryContext(ctx, `SELECT id,origin FROM content_translation WHERE entity_kind=? AND entity_id=? AND id>? ORDER BY id LIMIT ?`, kind, entityID, cursor, remaining)
 		if err != nil {
 			return false, err
 		}
+		var models []int64
 		for rows.Next() {
-			if err = rows.Scan(&cursor); err != nil {
+			var origin string
+			if err = rows.Scan(&cursor, &origin); err != nil {
 				_ = rows.Close()
 				return false, err
 			}
 			refresh = append(refresh, cursor)
+			if origin == "model" {
+				models = append(models, cursor)
+			}
 		}
 		err = rows.Err()
 		_ = rows.Close()
@@ -318,8 +336,27 @@ func prepareCatalogPublicationTranslationBatch(ctx context.Context, tx *catalogW
 		// Empty keys can be consumed as a group when this pass has made
 		// no prior progress. A later write can still invalidate them.
 		if keys == 0 && len(refresh) == 0 {
+			if err = prepareEmptyCatalogCreditKeys(ctx, tx.Tx, operation); err != nil {
+				return false, err
+			}
 			_, err = tx.ExecContext(ctx, catalogPublicationPrepareEmptyTranslations, operation)
 			return true, err
+		}
+		changed, err := prepareCatalogCreditKey(ctx, tx.Tx, operation, kind, entityID)
+		if err != nil {
+			return false, err
+		}
+		for _, id := range models {
+			if changed {
+				obsolete = append(obsolete, id)
+				_, err = tx.ExecContext(ctx, `INSERT INTO source_catalog_publication_entity(operation_id,entity_kind,entity_id,translation_prepared,media_prepared)
+					VALUES(?,'credit_model',?,1,1) ON CONFLICT DO UPDATE SET translation_prepared=1,media_prepared=1`, operation, id)
+			} else {
+				_, err = tx.ExecContext(ctx, `DELETE FROM source_catalog_publication_entity WHERE operation_id=? AND entity_kind='credit_model' AND entity_id=?`, operation, id)
+			}
+			if err != nil {
+				return false, err
+			}
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE source_catalog_publication_entity SET after_translation_id=?,translation_prepared=?
 			WHERE operation_id=? AND entity_kind=? AND entity_id=?`, cursor, len(refresh) < limit, operation, kind, entityID); err != nil {
@@ -327,9 +364,18 @@ func prepareCatalogPublicationTranslationBatch(ctx context.Context, tx *catalogW
 		}
 	}
 	if len(refresh) > 0 {
-		_, err := tx.ExecContext(ctx, `UPDATE content_translation SET (source_id,browsable)=(SELECT source_id,browsable
+		var changedScope string
+		var args []any
+		if len(obsolete) > 0 {
+			changedScope = "CASE WHEN content_translation.id IN (" + sqlPlaceholders(len(obsolete)) + ") THEN 0 ELSE browsable END"
+			args = int64Args(obsolete)
+		} else {
+			changedScope = "browsable"
+		}
+		args = append(args, int64Args(refresh)...)
+		_, err := tx.ExecContext(ctx, `UPDATE content_translation SET (source_id,browsable)=(SELECT source_id,`+changedScope+`
 			FROM content_translation_scope_live WHERE translation_id=content_translation.id)
-			WHERE id IN (`+sqlPlaceholders(len(refresh))+`)`, int64Args(refresh)...)
+			WHERE id IN (`+sqlPlaceholders(len(refresh))+`)`, args...)
 		if err != nil {
 			return false, err
 		}
@@ -459,6 +505,9 @@ func catalogPublicationOwner(kind string, generation int64) string {
 var catalogPublicationRelations = []string{"source_catalog_search_doc", "source_catalog_file", "source_catalog_entry_admission", "source_catalog_episode_pending", "source_catalog_episode_publication", "catalog_series_member", "catalog_series", "source_catalog_entry", "content_translation", "work_source_presence", "media_file_location"}
 
 func (s *Server) cleanupCatalogPublications(ctx context.Context) error {
+	if err := s.cleanupPublishedCreditModels(ctx); err != nil {
+		return err
+	}
 	for _, table := range catalogPublicationRelations {
 		for {
 			tx, release, err := beginTxWithDatabaseBusyRetry(ctx, s.db)

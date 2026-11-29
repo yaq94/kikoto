@@ -38,6 +38,9 @@ func (s *Server) translateStoredContent(ctx context.Context, cfg translation.Con
 	}
 
 	key := contentTranslationCacheKey(kind, entityID, entityKey, in.Field, target.modelLanguage, text, "model", cfg.Model, cfg.BaseURL, translation.TemplateVersion, cfg.DisableThinking)
+	if in.Field == "tag" {
+		key = translation.CreditQueueKey(ctx, key)
+	}
 	configKey := translation.ConfigKey(cfg)
 	if rows, lookupErr := s.lookupContentTranslations(ctx, []string{key}); lookupErr == nil {
 		if row, ok := rows[key]; ok && row.Origin == "model" && row.ConfigKey == configKey {
@@ -49,7 +52,11 @@ func (s *Server) translateStoredContent(ctx context.Context, cfg translation.Con
 		}
 	}
 
-	if shared, ok := s.sharedTagTranslation(ctx, in.Field, target.modelLanguage, text, configKey); ok {
+	shared, sharedOK, err := s.sharedTagTranslation(ctx, in.Field, target.modelLanguage, text, configKey)
+	if err != nil {
+		return translatedContent{}, "", err
+	}
+	if sharedOK {
 		row := contentTranslationRow{
 			CacheKey: key, EntityKind: kind, EntityID: entityID, EntityKey: entityKey,
 			Field: in.Field, Language: target.modelLanguage, SourceText: text,
@@ -88,7 +95,7 @@ func (s *Server) translateStoredContent(ctx context.Context, cfg translation.Con
 	if err != nil {
 		return translatedContent{}, "", err
 	}
-	s.rememberTagTranslation(in.Field, target.modelLanguage, text, configKey, translated)
+	s.rememberTagTranslation(ctx, in.Field, target.modelLanguage, text, configKey, translated)
 	display, err := displayText(translated, target.modelLanguage, target, field.Names)
 	if err != nil {
 		return translatedContent{}, "", err
@@ -153,8 +160,12 @@ func (s *Server) translateOnLane(ctx context.Context, cfg translation.Config, ke
 		return "", err
 	}
 	queue := s.contentTranslationQueue(cfg)
+	key = translation.CreditQueueKey(ctx, key)
 	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	run := func(callCtx context.Context) (translation.Result, error) {
+		if err := translation.CheckCreditSnapshot(translation.CopyCreditSnapshot(callCtx, ctx), s.db); err != nil {
+			return translation.Result{}, err
+		}
 		if cfg.BaseURL == "" {
 			return translation.Result{}, &translation.Error{Code: "translation_not_configured", Message: "Configure a translation service first."}
 		}
@@ -175,6 +186,9 @@ func (s *Server) translateOnLane(ctx context.Context, cfg translation.Config, ke
 		return "", err
 	}
 	// Convert the script while the protected names are still placeholders.
+	if err := translation.CheckCreditSnapshot(ctx, s.db); err != nil {
+		return "", err
+	}
 	// Restoring first would hand a published circle or cast name to OpenCC and
 	// silently rewrite it.
 	output := result.Text
@@ -201,7 +215,11 @@ func (s *Server) translateThroughModel(ctx context.Context, cfg translation.Conf
 		return translatedContent{TranslatedText: display}, "native", nil
 	}
 	configKey := translation.ConfigKey(cfg)
-	if shared, ok := s.sharedTagTranslation(ctx, in.Field, target.modelLanguage, text, configKey); ok {
+	shared, sharedOK, err := s.sharedTagTranslation(ctx, in.Field, target.modelLanguage, text, configKey)
+	if err != nil {
+		return translatedContent{}, "", err
+	}
+	if sharedOK {
 		display, convertErr := displayText(shared, target.modelLanguage, target, field.Names)
 		if convertErr != nil {
 			return translatedContent{}, "", convertErr
@@ -209,6 +227,7 @@ func (s *Server) translateThroughModel(ctx context.Context, cfg translation.Conf
 		return translatedContent{TranslatedText: display, CacheStatus: "hit"}, "translated", nil
 	}
 	key := sourceFieldTranslationCacheKey(in.SourceID, in.Code, in.Field, in.Path, target.modelLanguage, text, cfg.Model, cfg.BaseURL, translation.TemplateVersion, cfg.DisableThinking)
+	key = translation.CreditQueueKey(ctx, key)
 	if rows, lookupErr := s.lookupSourceFieldTranslations(ctx, []string{key}); lookupErr == nil {
 		if row, ok := rows[key]; ok && row.Model == cfg.Model && row.TemplateVersion == translation.TemplateVersion {
 			display, convertErr := displayText(row.TranslatedText, row.Language, target, field.Names)
@@ -237,7 +256,7 @@ func (s *Server) translateThroughModel(ctx context.Context, cfg translation.Conf
 	if err != nil {
 		return translatedContent{}, "", err
 	}
-	s.rememberTagTranslation(in.Field, target.modelLanguage, text, configKey, translated)
+	s.rememberTagTranslation(ctx, in.Field, target.modelLanguage, text, configKey, translated)
 	display, err := displayText(translated, target.modelLanguage, target, field.Names)
 	if err != nil {
 		return translatedContent{}, "", err

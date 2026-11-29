@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 type splitSnapshot struct {
@@ -369,6 +371,10 @@ func commitReadySplitTx(ctx context.Context, tx *sql.Tx, split *storedSplit) err
 	}
 	// Remove the active association before restoring review ownership, so the
 	// compatibility triggers cannot copy a selected side into the other side.
+	finishCredits, err := translation.WatchWorkCreditsTx(ctx, tx, split.Snapshot.Current.Members...)
+	if err != nil {
+		return err
+	}
 	for _, id := range split.Snapshot.Current.Members {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM shared_identity_member WHERE work_id=? AND operation_id=?`, id, split.Snapshot.AssociationID); err != nil {
 			return err
@@ -402,7 +408,10 @@ func commitReadySplitTx(ctx context.Context, tx *sql.Tx, split *storedSplit) err
 	if _, err := tx.ExecContext(ctx, `UPDATE shared_association SET status='undone',updated_at=CURRENT_TIMESTAMP WHERE id=?`, split.Snapshot.AssociationID); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE shared_association SET status='completed',updated_at=CURRENT_TIMESTAMP WHERE id=?`, split.ID)
+	if err := finishCredits(); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE shared_association SET status='completed',updated_at=CURRENT_TIMESTAMP WHERE id=?`, split.ID)
 	if err == nil {
 		split.Status = "completed"
 	}

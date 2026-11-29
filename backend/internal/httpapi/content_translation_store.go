@@ -123,7 +123,7 @@ func (s *Server) lookupContentTranslations(ctx context.Context, keys []string) (
 				SELECT id, cache_key, entity_kind, entity_id, entity_key, field, language,
 				       source_text, translated_text, origin, config_key, model, template_version
 			FROM content_translation
-			WHERE cache_key IN (`+placeholders+`)`, args...)
+				WHERE cache_key IN (`+placeholders+`) AND NOT `+translation.CommittedCreditModelSQL("content_translation"), args...)
 		if err != nil {
 			return nil, fmt.Errorf("lookup content translations: %w", err)
 		}
@@ -165,6 +165,9 @@ func (s *Server) saveContentTranslations(ctx context.Context, rows []contentTran
 		return "", fmt.Errorf("save content translations: %w", err)
 	}
 	defer release()
+	if err := translation.CheckCreditSnapshot(ctx, tx); err != nil {
+		return "", err
+	}
 	keys := make([]string, 0, len(rows))
 	for _, row := range rows {
 		if row.CacheKey == "" {
@@ -175,19 +178,25 @@ func (s *Server) saveContentTranslations(ctx context.Context, rows []contentTran
 	// New rows get their scope from the insert trigger. Only keys already in
 	// this locked snapshot need the explicit upsert refresh; compiling it for
 	// every new translation repeats the same expensive publication-aware work.
-	existingRows, err := tx.QueryContext(ctx, `SELECT cache_key FROM content_translation
+	existingRows, err := tx.QueryContext(ctx, `SELECT cache_key,`+translation.CommittedCreditModelSQL("content_translation")+` FROM content_translation
 		WHERE cache_key IN (`+sqlPlaceholders(len(keys))+`)`, stringArgs(keys)...)
 	if err != nil {
 		return "", fmt.Errorf("read existing translation keys: %w", err)
 	}
 	var existingKeys []string
+	var retiredKeys []string
 	for existingRows.Next() {
 		var key string
-		if err := existingRows.Scan(&key); err != nil {
+		var retired bool
+		if err := existingRows.Scan(&key, &retired); err != nil {
 			_ = existingRows.Close()
 			return "", err
 		}
-		existingKeys = append(existingKeys, key)
+		if retired {
+			retiredKeys = append(retiredKeys, key)
+		} else {
+			existingKeys = append(existingKeys, key)
+		}
 	}
 	if err := existingRows.Err(); err != nil {
 		_ = existingRows.Close()
@@ -195,6 +204,14 @@ func (s *Server) saveContentTranslations(ctx context.Context, rows []contentTran
 	}
 	if err := existingRows.Close(); err != nil {
 		return "", err
+	}
+	// A committed publication can still be retiring exact old rows. Only
+	// replace keys present in this locked snapshot; new translations do not
+	// compile or execute a deletion. Cleanup retains the replacement's new id.
+	if len(retiredKeys) > 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM content_translation WHERE cache_key IN (`+sqlPlaceholders(len(retiredKeys))+`)`, stringArgs(retiredKeys)...); err != nil {
+			return "", err
+		}
 	}
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO content_translation(
@@ -406,50 +423,52 @@ func (v *tagVocabulary) store(scope string, values map[string]string) {
 
 // tagVocabularyScope names the answers a vocabulary covers: one model
 // configuration produces one set of tag texts for one language.
-func tagVocabularyScope(language, configKey string) string {
-	return language + "|" + configKey
+func tagVocabularyScope(ctx context.Context, language, configKey string) string {
+	return translation.CreditQueueKey(ctx, language+"|"+configKey)
 }
 
 // sharedTagTranslation answers a tag from the vocabulary already written for
 // this language and configuration, translating it once on a cold start.
-func (s *Server) sharedTagTranslation(ctx context.Context, field, language, sourceText, configKey string) (string, bool) {
+func (s *Server) sharedTagTranslation(ctx context.Context, field, language, sourceText, configKey string) (string, bool, error) {
 	if field != "tag" || sourceText == "" || configKey == "" {
-		return "", false
+		return "", false, nil
 	}
-	scope := tagVocabularyScope(language, configKey)
+	scope := tagVocabularyScope(ctx, language, configKey)
 	if value, ok := s.tagTranslations.lookup(scope, sourceText); ok {
-		return value, value != ""
+		return value, value != "", nil
 	}
+	creditKey := translation.CreditQueueKey(ctx, "")
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT source_text, MIN(translated_text) FROM content_translation
 		WHERE language = ? AND entity_kind = 'work' AND field = 'tag'
 		  AND config_key = ? AND origin = 'model'
-		GROUP BY source_text`, language, configKey)
+		  AND (? = '' OR substr(cache_key, -length(?)) = ?)
+		GROUP BY source_text`, language, configKey, creditKey, creditKey, creditKey)
 	if err != nil {
-		return "", false
+		return "", false, fmt.Errorf("load shared tag translations: %w", err)
 	}
 	defer rows.Close()
 	values := map[string]string{}
 	for rows.Next() {
 		var source, translated string
-		if rows.Scan(&source, &translated) != nil {
-			return "", false
+		if err := rows.Scan(&source, &translated); err != nil {
+			return "", false, fmt.Errorf("read shared tag translation: %w", err)
 		}
 		values[source] = translated
 	}
-	if rows.Err() != nil {
-		return "", false
+	if err := rows.Err(); err != nil {
+		return "", false, fmt.Errorf("load shared tag translations: %w", err)
 	}
 	s.tagTranslations.store(scope, values)
 	value, ok := values[sourceText]
-	return value, ok && value != ""
+	return value, ok && value != "", nil
 }
 
 // rememberTagTranslation keeps a just-produced tag answer for the rest of the
 // process, so the next card showing the same badge does not ask the model.
-func (s *Server) rememberTagTranslation(field, language, sourceText, configKey, translated string) {
+func (s *Server) rememberTagTranslation(ctx context.Context, field, language, sourceText, configKey, translated string) {
 	if field != "tag" || sourceText == "" || translated == "" || configKey == "" {
 		return
 	}
-	s.tagTranslations.remember(tagVocabularyScope(language, configKey), sourceText, translated)
+	s.tagTranslations.remember(tagVocabularyScope(ctx, language, configKey), sourceText, translated)
 }

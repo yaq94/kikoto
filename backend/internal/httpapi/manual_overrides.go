@@ -17,6 +17,7 @@ import (
 	"github.com/yexca/kikoto/backend/internal/dlsite"
 	"github.com/yexca/kikoto/backend/internal/download"
 	"github.com/yexca/kikoto/backend/internal/sqlutil"
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 type workManualOverrides struct {
@@ -31,10 +32,7 @@ type workManualOverrides struct {
 	Cover       *manualOverrideCover   `json:"cover,omitempty"`
 }
 
-type manualOverrideEntity struct {
-	Name       string `json:"name"`
-	ExternalID string `json:"externalId"`
-}
+type manualOverrideEntity = translation.ManualCircleCredit
 
 type manualOverrideSeries struct {
 	Name             string `json:"name"`
@@ -42,10 +40,7 @@ type manualOverrideSeries struct {
 	CircleExternalID string `json:"circleExternalId"`
 }
 
-type manualOverridePerson struct {
-	Name     string `json:"name"`
-	PersonID int64  `json:"personId"`
-}
+type manualOverridePerson = translation.ManualPersonCredit
 
 type manualOverrideCover struct {
 	AssetPath    string `json:"assetPath"`
@@ -148,11 +143,20 @@ func (s *Server) updateWorkManualOverrides(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
+	finishCredits, err := translation.WatchWorkCreditsTx(r.Context(), tx, workID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	for field := range fields {
 		if err := patchManualOverride(r.Context(), tx, workID, field, payload, user.ID); err != nil {
 			writeError(w, err)
 			return
 		}
+	}
+	if err := finishCredits(); err != nil {
+		writeError(w, err)
+		return
 	}
 	if err := tx.Commit(); err != nil {
 		writeError(w, err)
@@ -255,6 +259,11 @@ func (s *Server) deleteWorkManualOverride(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
+	finishCredits, err := translation.WatchWorkCreditsTx(r.Context(), tx, workID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	var oldAsset string
 	if field == "cover" {
 		if err := tx.QueryRowContext(r.Context(), "SELECT asset_path FROM work_manual_override WHERE work_id = ? AND field_name = 'cover'", workID).Scan(&oldAsset); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -268,6 +277,10 @@ func (s *Server) deleteWorkManualOverride(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := deleteManualOverrideRelations(r.Context(), tx, workID, field); err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := finishCredits(); err != nil {
 		writeError(w, err)
 		return
 	}

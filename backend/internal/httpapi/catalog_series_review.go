@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 // A series evaluation has its own work identity. Its members are neither
@@ -69,11 +71,20 @@ func (s *Server) updateCatalogSeriesReview(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		workID.Int64, err = insertWorkWithEdition(r.Context(), tx.Tx, "", title)
+		finishCredits, creditErr := translation.WatchSeriesCreditsTx(r.Context(), tx.Tx, id)
+		if creditErr != nil {
+			writeError(w, creditErr)
+			return
+		}
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		if _, err = tx.ExecContext(r.Context(), `UPDATE catalog_series SET work_id=? WHERE id=?`, workID.Int64, id); err != nil {
+			writeError(w, err)
+			return
+		}
+		if err = finishCredits(); err != nil {
 			writeError(w, err)
 			return
 		}

@@ -12,6 +12,7 @@ import (
 	"github.com/yexca/kikoto/backend/internal/dlsite"
 	"github.com/yexca/kikoto/backend/internal/metasync"
 	"github.com/yexca/kikoto/backend/internal/sqlutil"
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 // Circle metadata synchronization owns DLsite profile and product refreshes,
@@ -180,11 +181,18 @@ func updateMakerPartySnapshot(ctx context.Context, tx *sql.Tx, partyID, provider
 // renameParty follows a provider's circle name without rewriting a party
 // whose name already matches.
 func renameParty(ctx context.Context, tx *sql.Tx, partyID int64, name string) error {
-	_, err := tx.ExecContext(ctx, `UPDATE party SET provider_name=?,display_name=CASE WHEN manual_name<>'' THEN manual_name ELSE ? END,
+	finishCredits, err := translation.WatchPartyCreditsTx(ctx, tx, partyID)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE party SET provider_name=?,display_name=CASE WHEN manual_name<>'' THEN manual_name ELSE ? END,
  sort_name=LOWER(CASE WHEN manual_name<>'' THEN manual_name ELSE ? END),updated_at=CURRENT_TIMESTAMP
  WHERE id=? AND NOT EXISTS(SELECT 1 FROM party_alias WHERE party_id=party.id AND source IN ('merged_name','merged_alias') AND LOWER(alias)=LOWER(?))
  AND (provider_name IS NOT ? OR display_name IS NOT CASE WHEN manual_name<>'' THEN manual_name ELSE ? END)`, name, name, name, partyID, name, name, name)
-	return err
+	if err != nil {
+		return err
+	}
+	return finishCredits()
 }
 
 // partyMetadataSnapshotRetention is how many snapshots each circle keeps per

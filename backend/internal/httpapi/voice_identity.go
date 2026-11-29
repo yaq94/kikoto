@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 type voiceCreditSnapshotRow struct {
@@ -50,6 +52,10 @@ func voiceCreditActors(raw string) []voiceActorIdentity {
 // longer names. A credit that already matches is left untouched, so it does
 // not advance the recommendation revision.
 func writeVoiceCredits(ctx context.Context, tx *sql.Tx, workID int64, providerID sql.NullInt64, actors []voiceActorIdentity) error {
+	finishCredits, err := translation.WatchWorkCreditsTx(ctx, tx, workID)
+	if err != nil {
+		return err
+	}
 	var provider any
 	if providerID.Valid {
 		provider = providerID.Int64
@@ -72,7 +78,7 @@ func writeVoiceCredits(ctx context.Context, tx *sql.Tx, workID int64, providerID
 			return err
 		}
 	}
-	return nil
+	return finishCredits()
 }
 
 type voiceActorIdentity struct {
@@ -89,6 +95,10 @@ func upsertPersonIdentity(ctx context.Context, tx *sql.Tx, name string, provider
 			WHERE provider_id = ? AND id_type = 'voice_actor_id' AND external_id = ?
 		`, providerID.Int64, externalID).Scan(&personID)
 		if err == nil {
+			finishCredits, err := translation.WatchPersonCreditsTx(ctx, tx, personID)
+			if err != nil {
+				return 0, err
+			}
 			// Follow a provider rename, but never let a name that an
 			// administrator merged into this person replace the display name
 			// they kept when the merged identity arrives again.
@@ -112,7 +122,7 @@ func upsertPersonIdentity(ctx context.Context, tx *sql.Tx, name string, provider
 			`, personID, name); err != nil {
 				return 0, err
 			}
-			return personID, nil
+			return personID, finishCredits()
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return 0, err

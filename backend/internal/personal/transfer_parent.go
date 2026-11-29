@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 const maxTransferParentDepth = 64
@@ -198,6 +200,10 @@ func ensureParent(ctx context.Context, tx *sql.Tx, planned transferParent, paren
 	switch {
 	case resolved.workID != 0:
 	case resolved.seriesID != 0:
+		finishCredits, err := translation.WatchSeriesCreditsTx(ctx, tx, resolved.seriesID)
+		if err != nil {
+			return resolved, nil, "", err
+		}
 		workID, err := insertTransferWork(ctx, tx, "", resolved.title, "series")
 		if err != nil {
 			return resolved, nil, "", err
@@ -211,6 +217,9 @@ func ensureParent(ctx context.Context, tx *sql.Tx, planned transferParent, paren
 			return resolved, nil, "parent_conflict", nil
 		}
 		resolved.workID = workID
+		if err = finishCredits(); err != nil {
+			return resolved, nil, "", err
+		}
 	default:
 		created = true
 		workID, err := insertTransferWork(ctx, tx, "", resolved.title, "series")
@@ -432,6 +441,10 @@ func ensureEpisodeParent(ctx context.Context, tx *sql.Tx, episode, parent int64)
 	if existing.Valid && existing.Int64 != parent {
 		return "parent_conflict", nil
 	}
+	finishCredits, err := translation.WatchWorkCreditsTx(ctx, tx, episode, parent)
+	if err != nil {
+		return "", err
+	}
 	result, err := tx.ExecContext(ctx, `UPDATE work SET parent_work_id=? WHERE id=? AND (parent_work_id IS NULL OR parent_work_id=?)`, parent, episode, parent)
 	if err != nil {
 		return "", err
@@ -443,5 +456,5 @@ func ensureEpisodeParent(ctx context.Context, tx *sql.Tx, episode, parent int64)
 	if changed != 1 {
 		return "parent_conflict", nil
 	}
-	return "", nil
+	return "", finishCredits()
 }

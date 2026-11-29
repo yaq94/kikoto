@@ -7,7 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
+
+	"github.com/yexca/kikoto/backend/internal/dlsite"
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 // Voice credits and DLsite circle relations are projected from each work's
@@ -145,24 +149,72 @@ func (s *Server) applyVoiceCreditProjections(ctx context.Context, batch []voiceC
 	}
 	defer release()
 	for _, projection := range batch {
-		actors := voiceCreditActors(projection.Raw)
-		hash, err := snapshotProjectionHash(struct {
-			ProviderID sql.NullInt64
-			Actors     []voiceActorIdentity
-		}{projection.ProviderID, actors})
-		if err != nil {
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT voice_credit_projection"); err != nil {
 			return err
 		}
-		if hash != projection.RecordedHash {
-			if err := writeVoiceCredits(ctx, tx.Tx, projection.WorkID, projection.ProviderID, actors); err != nil {
+		err := applyVoiceCreditProjection(ctx, tx.Tx, projection)
+		if err != nil {
+			if !snapshotProjectionDecodeError(err) {
 				return err
 			}
+			if _, rollbackErr := tx.ExecContext(ctx, "ROLLBACK TO voice_credit_projection"); rollbackErr != nil {
+				return errors.Join(err, rollbackErr)
+			}
+			slog.Warn("snapshot projection deferred", "kind", snapshotProjectionVoiceCredits, "work_id", projection.WorkID, "snapshot_id", projection.SnapshotID, "error", err)
 		}
-		if err := recordSnapshotProjection(ctx, tx, projection.WorkID, snapshotProjectionVoiceCredits, projection.SnapshotID, hash); err != nil {
+		if _, err := tx.ExecContext(ctx, "RELEASE voice_credit_projection"); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+func snapshotProjectionDecodeError(err error) bool {
+	var syntax *json.SyntaxError
+	var valueType *json.UnmarshalTypeError
+	return errors.As(err, &syntax) || errors.As(err, &valueType)
+}
+
+func validateProjectionSnapshot(raw string) error {
+	var envelope struct {
+		Product json.RawMessage `json:"product"`
+	}
+	if err := json.Unmarshal([]byte(raw), &envelope); err != nil {
+		return err
+	}
+	payload := []byte(raw)
+	if len(envelope.Product) > 0 {
+		payload = envelope.Product
+	}
+	var product dlsite.Product
+	return json.Unmarshal(payload, &product)
+}
+
+func applyVoiceCreditProjection(ctx context.Context, tx *sql.Tx, projection voiceCreditProjection) error {
+	if err := validateProjectionSnapshot(projection.Raw); err != nil {
+		return err
+	}
+	actors := voiceCreditActors(projection.Raw)
+	hash, err := snapshotProjectionHash(struct {
+		ProviderID sql.NullInt64
+		Actors     []voiceActorIdentity
+	}{projection.ProviderID, actors})
+	if err != nil {
+		return err
+	}
+	if hash != projection.RecordedHash {
+		if err := writeVoiceCredits(ctx, tx, projection.WorkID, projection.ProviderID, actors); err != nil {
+			return err
+		}
+	} else if _, err := translation.LoadCreditNames(ctx, tx, "work", projection.WorkID); err != nil {
+		// A tolerant actor parser can produce the previous hash from damaged
+		// evidence. Do not acknowledge that snapshot without the strict read.
+		return err
+	}
+	if err := recordSnapshotProjection(ctx, tx, projection.WorkID, snapshotProjectionVoiceCredits, projection.SnapshotID, hash); err != nil {
+		return err
+	}
+	return nil
 }
 
 // dlsitePartyProjection is one work's latest DLsite snapshot.
@@ -276,6 +328,12 @@ func (s *Server) applyDLsitePartyProjections(ctx context.Context, batch []dlsite
 	changed := []int64{}
 	hashes := make([]string, len(batch))
 	for index, projection := range batch {
+		// Invalid historical input stays unacknowledged so repairing the same
+		// snapshot retries it. An empty parsed party is not proof of validity.
+		if err := validateProjectionSnapshot(projection.Raw); err != nil {
+			slog.Warn("snapshot projection deferred", "kind", snapshotProjectionDLsiteParty, "work_id", projection.WorkID, "snapshot_id", projection.SnapshotID, "error", err)
+			continue
+		}
 		party := parsePartyFromDLsiteSnapshot(projection.Raw)
 		rawDigest := sha256.Sum256([]byte(projection.Raw))
 		hash, err := snapshotProjectionHash(struct {
@@ -293,8 +351,8 @@ func (s *Server) applyDLsitePartyProjections(ctx context.Context, batch []dlsite
 		if hash == projection.RecordedHash {
 			continue
 		}
-		changed = append(changed, projection.WorkID)
 		if !dlsiteMakerIDPattern.MatchString(party.ExternalID) || party.DisplayName == "" {
+			changed = append(changed, projection.WorkID)
 			continue
 		}
 		current, err := s.dlsitePartyProjectionCurrent(ctx, projection.dlsitePartySnapshotProjection, party)
@@ -303,9 +361,15 @@ func (s *Server) applyDLsitePartyProjections(ctx context.Context, batch []dlsite
 		}
 		if !current {
 			if err := s.writeDLsitePartyProjection(ctx, projection.dlsitePartySnapshotProjection, party); err != nil {
+				if snapshotProjectionDecodeError(err) {
+					hashes[index] = ""
+					slog.Warn("snapshot projection deferred", "kind", snapshotProjectionDLsiteParty, "work_id", projection.WorkID, "snapshot_id", projection.SnapshotID, "error", err)
+					continue
+				}
 				return nil, err
 			}
 		}
+		changed = append(changed, projection.WorkID)
 	}
 	// Recorded after every write of the batch, because a relation write drops
 	// the work's earlier record.
@@ -315,6 +379,9 @@ func (s *Server) applyDLsitePartyProjections(ctx context.Context, batch []dlsite
 	}
 	defer release()
 	for index, projection := range batch {
+		if hashes[index] == "" {
+			continue
+		}
 		if err := recordSnapshotProjection(ctx, tx, projection.WorkID, snapshotProjectionDLsiteParty, projection.SnapshotID, hashes[index]); err != nil {
 			return nil, err
 		}

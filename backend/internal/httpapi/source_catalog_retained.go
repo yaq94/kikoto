@@ -4,7 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
+
+	"github.com/yexca/kikoto/backend/internal/catalogadmission"
 )
 
 type catalogEntryQueryer interface {
@@ -16,16 +17,7 @@ type catalogEntryQueryer interface {
 // stay readable. The parent publication row keeps a ready entry hidden until
 // all activation batches finish and one row flips the complete split public.
 func catalogEntryPendingSQL(alias string) string {
-	return fmt.Sprintf(`NOT EXISTS(
-		SELECT 1 FROM source_catalog_episode_pending pending
-		WHERE pending.catalog_entry_id=%[1]s.id
-			AND NOT EXISTS(
-				SELECT 1 FROM source_catalog_episode_publication publication
-				WHERE publication.source_id=pending.source_id
-					AND publication.parent_root=pending.parent_root
-					AND publication.state='published'
-			)
-	)`, alias)
+	return catalogadmission.PendingSQL(alias)
 }
 
 func resolveCatalogEntry(ctx context.Context, q catalogEntryQueryer, id int64) (catalogEntry, error) {

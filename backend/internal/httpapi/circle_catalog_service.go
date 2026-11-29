@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 // Circle catalog persistence owns party identity, catalog rows, and
@@ -303,6 +305,10 @@ func (s *Server) upsertAuthoritativeWorkParty(ctx context.Context, workID int64,
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	finishCredits, err := translation.WatchWorkCreditsTx(ctx, tx, workID)
+	if err != nil {
+		return err
+	}
 	// Only relations that are no longer authoritative are deleted. Deleting
 	// and reinserting an unchanged relation would advance the recommendation
 	// revision for a projection that changed nothing.
@@ -342,6 +348,9 @@ func (s *Server) upsertAuthoritativeWorkParty(ctx context.Context, workID int64,
 		`, workID, relation.PartyID, relation.Role, providerID, strings.TrimSpace(source)); err != nil {
 			return err
 		}
+	}
+	if err := finishCredits(); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 type associationInput struct {
@@ -358,6 +360,17 @@ func registerAssociationObject(ctx context.Context, tx *sql.Tx, o *associationOb
 	if o.WorkID != nil {
 		return nil
 	}
+	finishCredits := func() error { return nil }
+	var err error
+	switch o.Subject.Kind {
+	case "catalog":
+		finishCredits, err = translation.WatchEntryCreditsTx(ctx, tx, subjectID)
+	case "series":
+		finishCredits, err = translation.WatchSeriesCreditsTx(ctx, tx, o.Subject.ID)
+	}
+	if err != nil {
+		return err
+	}
 	var id int64
 	code := matchCode(o.Code)
 	if code != "" {
@@ -402,7 +415,7 @@ func registerAssociationObject(ctx context.Context, tx *sql.Tx, o *associationOb
 	o.WorkID = &id
 	o.IdentityWorkID = id
 	o.Members = []int64{id}
-	return nil
+	return finishCredits()
 }
 
 func commitReadyAssociationTx(ctx context.Context, tx *sql.Tx, a *storedAssociation) error {
@@ -436,6 +449,10 @@ func commitReadyAssociationTx(ctx context.Context, tx *sql.Tx, a *storedAssociat
 		return errAssociationStale
 	}
 	members := append(append([]int64{}, left.Members...), right.Members...)
+	finishCredits, err := translation.WatchWorkCreditsTx(ctx, tx, members...)
+	if err != nil {
+		return err
+	}
 	// Resolve every existing group while separate, then publish the complete mapping.
 	for _, id := range members {
 		for _, user := range users {
@@ -451,6 +468,9 @@ func commitReadyAssociationTx(ctx context.Context, tx *sql.Tx, a *storedAssociat
 		}
 	}
 	applied, err := loadAssociationObject(ctx, tx, associationSubject{Kind: "work", ID: left.IdentityWorkID})
+	if err == nil {
+		err = finishCredits()
+	}
 	if err != nil {
 		return err
 	}

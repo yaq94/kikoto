@@ -132,6 +132,9 @@ func (s *Server) saveSourceFieldTranslations(ctx context.Context, rows []sourceF
 		return "", fmt.Errorf("save source field translations: %w", err)
 	}
 	defer release()
+	if err := translation.CheckCreditSnapshot(ctx, tx); err != nil {
+		return "", err
+	}
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO source_field_translation(
 		  cache_key, source_id, work_code, field, path, language,

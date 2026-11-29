@@ -115,6 +115,34 @@ no automatic translation path. Conversion failures return the verified original,
 `status=failed` and `translation_conversion_failed`; the same original/retry
 controls remain available. Conversion accepts at most 256 KiB of valid UTF-8 text.
 
+Public name evidence is resolved consistently for interactive fields, series and
+prefill. A linked catalog entry uses its work's credits; an unregistered entry
+uses its explicit title and sidecar credits. A series includes its admitted
+shared-source members and explicitly restored parent/episode works. Catalog
+aliases resolve to the retained successor before field validation, protection
+snapshots and cache identity are chosen. Series resolve member evidence in batches
+of at most 200 ids, deduplicate registered parent and episode works, and read one
+consistent database snapshot. Prefill shares an unregistered entry's decoded
+evidence across languages; every generation and persistence guard still checks
+the current published row before reusing that evidence.
+
+A changed published protection set retires only the affected model translations
+and their failure budgets. Native and unrelated rows remain valid. Source
+publication retains the old public set during preparation and retires the old
+models at its commit marker, including models for shared series on other
+sources. Coverage, search and prefill exclude those retired rows before physical
+cleanup; bounded cleanup preserves a replacement generated after the marker.
+The field snapshot is checked before and after generation and inside the cache
+or failure write transaction. An old protection set returns retryable
+`translation_content_changed` and does not spend the current retry budget.
+Prefill also rechecks source readability when a queued model call starts and when
+native, model or failure rows are saved. Disabling a source or changing its type
+prevents pending items from generating or recording a new failure budget.
+Registering a series or restoring an unchanged parent relation does not
+invalidate translations when its published names remain identical. Source
+display-cache and shared-tag vocabulary keys also distinguish the field's
+protected name set.
+
 The pure Go dependency `github.com/longbridgeapp/opencc` is pinned to `v0.3.13`.
 It embeds the upstream OpenCC dictionaries and requires no C runtime, dictionary
 installation or outbound request. The `s2t` converter initializes once per process
@@ -241,8 +269,9 @@ scan moves on. It writes native rows for text already in the target language
 before queueing model calls. A failed item is stored in
 `translation_prefill_failure` with its source hash, attempt count and next retry
 time; `NULL` next retry means no attempt is scheduled. The attempt budget
-survives a restart, and changed source text starts a new hash instead of
-inheriting the old failure. `complete` is written only when the effective corpus
+survives a restart. Changed source text starts a new hash, and changed published
+names retire the affected budget under the protection rules above.
+`complete` is written only when the effective corpus
 has at least one item and no missing, stale, failed or retry item. A scan that
 reaches its end with no continuable new item, no due retry and an exhausted
 failure writes `failed`; that status is not terminal and the next due retry or

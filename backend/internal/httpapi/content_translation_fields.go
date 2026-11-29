@@ -11,6 +11,7 @@ import (
 	"github.com/yexca/kikoto/backend/internal/kikoeru"
 	"github.com/yexca/kikoto/backend/internal/metadatatags"
 	"github.com/yexca/kikoto/backend/internal/metadatatitles"
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 type readableTranslationField struct {
@@ -106,11 +107,11 @@ func (s *Server) loadTranslationField(ctx context.Context, in contentTranslation
 	if err != nil {
 		return readableTranslationField{}, err
 	}
-	field := readableTranslationField{Names: append([]string{work.Circle}, work.VoiceActors...)}
-	field.Names = translationProtectedNames(field.Names, work.Title, work.Description)
-	for _, credit := range work.VoiceCredits {
-		field.Names = append(field.Names, credit.DisplayName)
+	names, err := translation.LoadCreditNames(ctx, s.db, "work", in.WorkID)
+	if err != nil {
+		return readableTranslationField{}, err
 	}
+	field := readableTranslationField{Names: names}
 	switch in.Field {
 	case "tag":
 		if slices.Contains(work.Tags, in.Text) {
@@ -209,98 +210,13 @@ func targetTitleFor(input workTitleInputs, text, language string, acceptSelected
 // A catalog card and its directory names can mention the circle or a voice
 // actor. Those names stay as published, even when no work is registered yet.
 func (s *Server) catalogEntryProtectedNames(ctx context.Context, entry catalogEntry) ([]string, error) {
-	names := translationProtectedNames(nil, entry.Title)
-	if entry.WorkID == nil {
-		// An unregistered card still carries the release credits the sidecar
-		// reader stored. Those names are published identity, not translatable
-		// prose, even though no work row exists yet.
-		cache, err := s.loadCatalogSidecars(ctx, entry)
-		if err != nil {
-			return nil, err
-		}
-		for _, sidecar := range cache.Sidecars {
-			names = append(names, sidecar.Circles...)
-			names = append(names, sidecar.VoiceActors...)
-		}
-		return names, nil
-	}
-	work, err := s.loadWorkDetail(ctx, 0, *entry.WorkID, false)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return names, nil
-		}
-		return nil, err
-	}
-	names = append(names, work.Circle)
-	names = translationProtectedNames(names, work.Title, work.Description)
-	names = append(names, work.VoiceActors...)
-	for _, credit := range work.VoiceCredits {
-		names = append(names, credit.DisplayName)
-	}
-	return names, nil
+	return translation.LoadCreditNames(ctx, s.db, "entry", entry.ID)
 }
 
 // A series title belongs to the same work as its episodes, so every member's
 // circle and cast are protected names for that title.
 func (s *Server) catalogSeriesProtectedNames(ctx context.Context, seriesID int64) ([]string, error) {
-	rows, err := s.catalogRead(ctx).QueryContext(ctx, `SELECT m.catalog_entry_id,COALESCE(e.work_id,0),e.title FROM catalog_series_member m
-		JOIN source_catalog_entry e ON e.id=m.catalog_entry_id
-		WHERE m.series_id=?`, seriesID)
-	if err != nil {
-		return nil, err
-	}
-	type member struct {
-		entryID, workID int64
-		title           string
-	}
-	members := []member{}
-	for rows.Next() {
-		var item member
-		if err = rows.Scan(&item.entryID, &item.workID, &item.title); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		members = append(members, item)
-	}
-	readErr := rows.Err()
-	_ = rows.Close()
-	if readErr != nil {
-		return nil, readErr
-	}
-	// Close the result set before loading each member. The caller may hold the
-	// only pooled connection, and a second query while a cursor is open would
-	// wait on itself.
-	names := []string{}
-	for _, item := range members {
-		names = append(names, translationProtectedNames(nil, item.title)...)
-		if item.workID == 0 {
-			// An episode that is not registered yet still publishes its credits
-			// in the release sidecar. Those names must stay verbatim too.
-			cache, loadErr := s.loadCatalogSidecars(ctx, catalogEntry{ID: item.entryID})
-			if loadErr != nil {
-				return nil, loadErr
-			}
-			for _, sidecar := range cache.Sidecars {
-				names = append(names, sidecar.Circles...)
-				names = append(names, sidecar.VoiceActors...)
-			}
-			continue
-		}
-		work, loadErr := s.loadWorkDetail(ctx, 0, item.workID, false)
-		if loadErr != nil {
-			if errors.Is(loadErr, sql.ErrNoRows) {
-				continue
-			}
-			return nil, loadErr
-		}
-		names = append(names, work.Circle)
-		names = append(names, translationProtectedNames(nil, work.Title, work.Description)...)
-		names = append(names, work.VoiceActors...)
-		for _, credit := range work.VoiceCredits {
-			names = append(names, credit.DisplayName)
-		}
-	}
-	return names, nil
+	return translation.LoadCreditNames(ctx, s.db, "series", seriesID)
 }
 
 func (s *Server) loadRemoteTranslationField(ctx context.Context, in contentTranslationRequest) (readableTranslationField, error) {

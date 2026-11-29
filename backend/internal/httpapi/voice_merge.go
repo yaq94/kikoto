@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 func (s *Server) mergeVoicePeople(ctx context.Context, targetID int64, sourceID int64) (map[string]any, error) {
@@ -18,10 +20,24 @@ func (s *Server) mergeVoicePeople(ctx context.Context, targetID int64, sourceID 
 	if err != nil {
 		return nil, err
 	}
+	finishTarget, err := translation.WatchPersonCreditsTx(ctx, tx, targetID)
+	if err != nil {
+		return nil, err
+	}
+	finishSource, err := translation.WatchPersonCreditsTx(ctx, tx, sourceID)
+	if err != nil {
+		return nil, err
+	}
 	if err := mergeVoiceRelations(ctx, tx, targetID, sourceID, sourceName); err != nil {
 		return nil, err
 	}
 	if err := deleteMergedVoicePerson(ctx, tx, sourceID); err != nil {
+		return nil, err
+	}
+	if err := finishTarget(); err != nil {
+		return nil, err
+	}
+	if err := finishSource(); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -166,10 +182,31 @@ func (s *Server) undoVoiceMerge(ctx context.Context, targetID int64, mergeID int
 	if err != nil {
 		return nil, err
 	}
+	workIDs := make([]int64, 0, len(record.snapshot.Credits)+len(record.snapshot.TargetCredits))
+	for _, credit := range record.snapshot.Credits {
+		workIDs = append(workIDs, credit.WorkID)
+	}
+	for _, credit := range record.snapshot.TargetCredits {
+		workIDs = append(workIDs, credit.WorkID)
+	}
+	finishRestored, err := translation.WatchWorkCreditsTx(ctx, tx, workIDs...)
+	if err != nil {
+		return nil, err
+	}
+	finishSource, err := translation.WatchPersonCreditsTx(ctx, tx, record.snapshot.SourcePerson.ID)
+	if err != nil {
+		return nil, err
+	}
 	if err := restoreVoiceMergeSnapshot(ctx, tx, targetID, record.snapshot); err != nil {
 		return nil, err
 	}
 	if err := markVoiceMergeUndone(ctx, tx, targetID, mergeID); err != nil {
+		return nil, err
+	}
+	if err := finishRestored(); err != nil {
+		return nil, err
+	}
+	if err := finishSource(); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

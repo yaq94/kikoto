@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+
+	"github.com/yexca/kikoto/backend/internal/translation"
 )
 
 func Merge(ctx context.Context, db *sql.DB, target, source int64) (int64, error) {
@@ -27,6 +29,10 @@ func Merge(ctx context.Context, db *sql.DB, target, source int64) (int64, error)
 	if err != nil {
 		return 0, err
 	}
+	finishCredits, err := watchSnapshotCredits(ctx, tx, before)
+	if err != nil {
+		return 0, err
+	}
 	if err := mergeRelations(ctx, tx, target, source, s.DisplayName); err != nil {
 		return 0, err
 	}
@@ -44,6 +50,9 @@ func Merge(ctx context.Context, db *sql.DB, target, source int64) (int64, error)
 	}
 	id, err := result.LastInsertId()
 	if err != nil {
+		return 0, err
+	}
+	if err := finishCredits(); err != nil {
 		return 0, err
 	}
 	return id, tx.Commit()
@@ -164,11 +173,41 @@ func Undo(ctx context.Context, db *sql.DB, target, mergeID int64) error {
 	if err != nil {
 		return err
 	}
+	finishCredits, err := watchSnapshotCredits(ctx, tx, record.Before, current)
+	if err != nil {
+		return err
+	}
 	if err := restore(ctx, tx, record, current); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE party_merge_review SET status='undone',undone_at=CURRENT_TIMESTAMP WHERE id=?", mergeID); err != nil {
 		return err
 	}
+	if err := finishCredits(); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// Undo also restores relations absent from the current database. Both the
+// recorded and current memberships must participate in the name comparison.
+func watchSnapshotCredits(ctx context.Context, tx *sql.Tx, snapshots ...snapshot) (func() error, error) {
+	var workIDs []int64
+	for _, snapshot := range snapshots {
+		for _, row := range snapshot["work_party"] {
+			if len(row) == 0 {
+				return nil, ErrConflict
+			}
+			raw, err := json.Marshal(row[0])
+			if err != nil {
+				return nil, ErrConflict
+			}
+			var id int64
+			if err := json.Unmarshal(raw, &id); err != nil {
+				return nil, ErrConflict
+			}
+			workIDs = append(workIDs, id)
+		}
+	}
+	return translation.WatchWorkCreditsTx(ctx, tx, workIDs...)
 }

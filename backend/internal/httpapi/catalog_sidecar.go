@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yexca/kikoto/backend/internal/openlist"
+	"github.com/yexca/kikoto/backend/internal/translation"
 	"golang.org/x/text/encoding/japanese"
 	"golang.org/x/text/transform"
 )
@@ -86,20 +87,9 @@ func lockCatalogSidecarSource(sourceID int64) func() {
 // meaningful when a source omits or reuses that timestamp. A missing digest
 // (including evidence written by an older release) is read once and then
 // cached.
-type catalogSidecarMeta struct {
-	RelativePath string   `json:"relativePath"`
-	Size         int64    `json:"size"`
-	ModifiedAt   string   `json:"modifiedAt,omitempty"`
-	Digest       string   `json:"digest,omitempty"`
-	VoiceActors  []string `json:"voiceActors"`
-	Circles      []string `json:"circles"`
-	Title        string   `json:"title,omitempty"`
-	FetchedAt    string   `json:"fetchedAt"`
-}
+type catalogSidecarMeta = translation.CreditSidecar
 
-type catalogSidecarCache struct {
-	Sidecars []catalogSidecarMeta `json:"sidecars"`
-}
+type catalogSidecarCache = translation.CreditSidecars
 
 // catalogSidecarCandidate is the narrow row the queued pass needs. It carries
 // no work or user state; the queue exists only to read release text.
@@ -316,106 +306,7 @@ func parseCatalogSidecar(body string) (voices, circles []string, title string) {
 }
 
 func catalogSidecarNames(body string, patterns []*regexp.Regexp) []string {
-	seen := map[string]bool{}
-	names := []string{}
-	for _, pattern := range patterns {
-		for _, match := range pattern.FindAllStringSubmatch(body, -1) {
-			if len(match) < 2 {
-				continue
-			}
-			for _, part := range splitCatalogSidecarNames(match[1]) {
-				key := strings.ToLower(part)
-				if part == "" || seen[key] {
-					continue
-				}
-				seen[key] = true
-				names = append(names, part)
-			}
-		}
-	}
-	sort.Strings(names)
-	return names
-}
-
-// A single credit line can name several people. Split on the separators used
-// by release pages, then drop trailing commentary such as a URL or role note.
-// Release pages also bracket a name inconsistently ("CV：逢坂成美" and
-// "CV：【逢坂成美】"), so a paired closing bracket left on the tail is markup,
-// not part of the name.
-func splitCatalogSidecarNames(raw string) []string {
-	raw = strings.TrimSpace(raw)
-	raw = strings.TrimRight(raw, "。.,，;；、 ")
-	fields := strings.FieldsFunc(raw, func(r rune) bool {
-		switch r {
-		case '/', '／', '、', ',', '，', '&', '＆', '+':
-			return true
-		}
-		return false
-	})
-	names := []string{}
-	for _, field := range fields {
-		field = trimCatalogSidecarBrackets(field)
-		if field == "" || len([]rune(field)) > 60 {
-			continue
-		}
-		// A URL or an obvious sentence is not a name.
-		if strings.Contains(field, "http") || strings.Contains(field, "：") || strings.Contains(field, ":") {
-			continue
-		}
-		names = append(names, field)
-	}
-	return names
-}
-
-// trimCatalogSidecarBrackets removes trailing markup around a name. A field
-// that is entirely bracketed is a name wrapper and is unwrapped. A bracket
-// after the name is a role note and is dropped, leaving the name. A stray
-// closing bracket is markup and is dropped too. The function never strips
-// punctuation from the middle of a name.
-func trimCatalogSidecarBrackets(value string) string {
-	value = strings.TrimSpace(strings.Trim(value, "　*・-—:："))
-	if index := strings.Index(strings.ToLower(value), "http"); index > 0 {
-		value = strings.TrimSpace(value[:index])
-	}
-	pairs := map[rune]rune{'）': '（', ')': '(', '】': '【', '」': '「', '』': '『', '〕': '〔', '］': '［'}
-	for {
-		runes := []rune(value)
-		if len(runes) == 0 {
-			return ""
-		}
-		last := runes[len(runes)-1]
-		opener, paired := pairs[last]
-		if !paired {
-			return strings.TrimSpace(value)
-		}
-		depth := 0
-		matched := -1
-		for index := len(runes) - 1; index >= 0; index-- {
-			switch runes[index] {
-			case last:
-				depth++
-			case opener:
-				depth--
-				if depth == 0 {
-					matched = index
-				}
-			}
-			if matched >= 0 {
-				break
-			}
-		}
-		if matched < 0 {
-			// An unmatched closing bracket is stray markup, not a name.
-			value = strings.TrimSpace(string(runes[:len(runes)-1]))
-			continue
-		}
-		if matched > 0 {
-			// "逢坂成美（CV）": the bracket annotates the name before it.
-			return strings.TrimSpace(string(runes[:matched]))
-		}
-		// "【逢坂成美】": the whole field is a bracketed name.
-		value = strings.TrimSpace(string(runes[1 : len(runes)-1]))
-	}
+	return translation.NamesFromLabels(body, patterns)
 }
 
 // catalogSidecarReadResult reports one bounded pass. The cache keeps every file
@@ -641,7 +532,14 @@ func (s *Server) storeCatalogSidecars(ctx context.Context, id int64, cache catal
 		return tx.Commit()
 	}
 	unchanged := sameCatalogSidecarEvidence(previous, string(raw))
+	finishCredits, err := translation.WatchEntryCreditsTx(ctx, tx.Tx, id)
+	if err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `UPDATE source_catalog_entry SET sidecar_json=?,sidecar_revision=? WHERE id=?`, string(raw), revision, id); err != nil {
+		return err
+	}
+	if err := finishCredits(); err != nil {
 		return err
 	}
 	if unchanged {

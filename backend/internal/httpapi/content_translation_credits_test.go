@@ -95,7 +95,7 @@ func TestContentTranslationCreditProtocolRebuildsLegacyModelCorpus(t *testing.T)
 	}
 	metadataReviewExec(t, s.db, `UPDATE translation_prefill_state SET config_key=?,status='complete',cursor_id=1`, legacyConfig)
 	version := translationRequest(t, host, listener, "GET", "/api/content-translations/version", "", 200)
-	if strings.HasSuffix(version["version"].(string), "|"+legacyTemplate) {
+	if strings.Contains(version["version"].(string), "|"+legacyTemplate) {
 		t.Error("browser still accepts the legacy display cache")
 	}
 	view := translationRequest(t, host, admin, "GET", "/api/settings/translation/prefill", "", 200)
