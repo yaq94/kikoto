@@ -264,3 +264,115 @@ test("a delayed opening directory cannot replace the result of a completed catal
     releaseOpening();
   }
 });
+
+test("a delayed folder cannot add stale tracks after the catalog directory is refreshed @desktop", async ({ page }) => {
+  await mockCatalogApplication(page);
+  await page.route("**/api/source-catalog/1", (route) => route.fulfill({ json: catalogDetail() }));
+  const folder = (title: string): CatalogTrack => ({
+    ...remoteTrackFixture({ type: "folder", title, streamUrl: "" }),
+    path: title,
+    children: [],
+  });
+  let releaseFolder!: () => void;
+  const folderGate = new Promise<void>((resolve) => {
+    releaseFolder = resolve;
+  });
+  let folderRequested = false;
+  let refreshed = false;
+  await page.route("**/api/source-catalog/1/tracks?*", async (route) => {
+    const path = new URL(route.request().url()).searchParams.get("path");
+    if (path === "Current folder") {
+      return route.fulfill({ json: { tracks: [catalogTrack("Current folder/current.wav")] } });
+    }
+    if (path === "Example folder") {
+      folderRequested = true;
+      await folderGate;
+      return route.fulfill({ json: { tracks: [catalogTrack("Example folder/stale.wav")] } });
+    }
+    return route.fulfill({
+      json: { tracks: [folder("Example folder"), ...(refreshed ? [folder("Current folder")] : [])] },
+    });
+  });
+  await page.route("**/api/source-catalog/1/refresh", (route) => {
+    refreshed = true;
+    return route.fulfill({ json: { status: "available" } });
+  });
+  try {
+    await page.goto("/catalog/1");
+    const catalog = page.getByRole("region", { name: "Source catalog work", exact: true });
+    await expect(catalog.getByRole("heading", { level: 1 })).toHaveText("Example catalog work");
+    await catalog
+      .getByRole("navigation", { name: "Folders", exact: true })
+      .getByRole("button", { name: /^Example folder/ })
+      .click();
+    await expect.poll(() => folderRequested).toBe(true);
+    await catalog.getByRole("button", { name: "Check sources", exact: true }).click();
+    const currentFolder = catalog
+      .getByRole("navigation", { name: "Folders", exact: true })
+      .getByRole("button", { name: /^Current folder/ });
+    await expect(currentFolder).toBeVisible();
+    const folderFinished = page.waitForEvent("requestfinished", {
+      predicate: (request) => new URL(request.url()).searchParams.get("path") === "Example folder",
+    });
+    releaseFolder();
+    await folderFinished;
+    await page.evaluate(
+      () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    );
+    await expect(catalog.getByRole("button", { name: /stale\.wav/ })).toHaveCount(0);
+    await currentFolder.click();
+    await expect(catalog.getByRole("button", { name: /current\.wav/ })).toBeVisible();
+  } finally {
+    releaseFolder();
+  }
+});
+
+test("a saved catalog review survives an older detail response @desktop", async ({ page }) => {
+  await mockCatalogApplication(page, "contributor");
+  let holdDetail = false;
+  let detailRequested = false;
+  let releaseDetail!: () => void;
+  const detailGate = new Promise<void>((resolve) => {
+    releaseDetail = resolve;
+  });
+  await page.route("**/api/source-catalog/1", async (route) => {
+    if (holdDetail) {
+      detailRequested = true;
+      await detailGate;
+    }
+    return route.fulfill({ json: catalogDetail({ workId: 1 }) });
+  });
+  await page.route("**/api/source-catalog/1/tracks?*", (route) =>
+    route.fulfill({ json: { tracks: [catalogTrack("saved.wav")] } }),
+  );
+  await page.route("**/api/source-catalog/1/user-state", (route) =>
+    route.fulfill({ json: { workId: 1, personalRating: 5, personalNote: "Example updated note" } }),
+  );
+  try {
+    await page.goto("/catalog/1");
+    const catalog = page.getByRole("region", { name: "Source catalog work", exact: true });
+    const note = catalog.getByLabel("Personal note", { exact: true });
+    const rating = catalog.getByLabel("Personal rating", { exact: true });
+    await expect(note).toHaveValue("Example saved note");
+    holdDetail = true;
+    await catalog.getByRole("button", { name: "Reload saved directory", exact: true }).click();
+    await expect.poll(() => detailRequested).toBe(true);
+    await note.fill("Example updated note");
+    await rating.selectOption("5");
+    await catalog.getByRole("button", { name: "Save review", exact: true }).click();
+    await expect(catalog.getByRole("status")).toHaveText("Review saved.");
+    const detailFinished = page.waitForEvent("requestfinished", {
+      predicate: (request) => new URL(request.url()).pathname === "/api/source-catalog/1",
+    });
+    releaseDetail();
+    await detailFinished;
+    await page.evaluate(
+      () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    );
+    await expect(note).toHaveValue("Example updated note");
+    await expect(rating).toHaveValue("5");
+    await expect(catalog.getByRole("button", { name: "Save review", exact: true })).toBeDisabled();
+  } finally {
+    releaseDetail();
+  }
+});
