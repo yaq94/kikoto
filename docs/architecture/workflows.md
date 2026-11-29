@@ -76,6 +76,38 @@ Media, cleanup, and database:
 - `database_backup`: a verified database copy with bounded retention (see
   [Database](../operations/database.md#backups)).
 
+## Catalog Scheduling Observations
+
+The protected application log emits `catalog-observation-v1` records for
+catalog scheduling evidence. One process instance id and consecutive sequence
+cover scheduler dispatches, scheduling HTTP writes, and a heartbeat every 30
+seconds while the job runner is active. Each record includes wall time,
+process monotonic elapsed time, and the count of in-flight scheduling writes.
+Stopping that observer emits `observer-stop`.
+
+An incremental dispatch is recorded after its transaction commits and before
+its worker starts, with the persisted sync run id and source id. `daily-due`
+identifies a daily boundary without a pending manual request or due weekly
+boundary. `manual-pending`, `weekly-recovery`, and `resume` retain their distinct
+causes; a non-forced run alone does not establish automatic daily execution.
+
+The outer HTTP handler records scheduling writes before authentication and
+records completion when the handler returns. The observed scopes are remote
+sources, file-source configuration, settings including translation prefill,
+catalog maintenance, workflow controls, library migration, and the single-entry
+manual scan at `POST /api/source-catalog/{id}/refresh`. Other source-catalog
+playback and personal-state requests are outside this scope. Records contain
+fixed method labels and registered route templates only; unmatched
+requests use a fixed template. They contain no URL query, supplied path
+segments, headers, request body, source display name, or personal record.
+
+These observations do not change scheduling or prove successful completion.
+Automatic daily attribution requires a complete live log interval, stable
+runtime binding, independent host wall/monotonic samples, and the settled run's
+actual counters. A sequence gap, process restart, observer stop, in-flight or
+observed scheduling write, missing heartbeat, or clock discontinuity makes the
+interval unsuitable for that attribution.
+
 ## First Library Metadata Prompt
 
 After a local scan finishes, Library offers metadata synchronization when active
